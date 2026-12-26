@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version and validate tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' interpreter/Cargo.toml | head -n1)
+          if [ -z "$cargo_version" ]; then
+            echo "::error::Could not read version from interpreter/Cargo.toml"
+            exit 1
+          fi
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "$GITHUB_REF_NAME" != "v$cargo_version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match interpreter/Cargo.toml version v$cargo_version"
+              exit 1
+            fi
+            version="$cargo_version"
+            tag="$GITHUB_REF_NAME"
+            prerelease=false
+          else
+            short_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-7)
+            version="${cargo_version}-dev.${GITHUB_RUN_NUMBER}+${short_sha}"
+            tag="nightly"
+            prerelease=true
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  build-runtime-macos:
+    name: Build runtime (macOS)
+    needs: meta
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, x86_64-apple-darwin
+
+      - name: Configure Apple toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+          echo "CLANG=$(xcrun --sdk iphoneos --find clang)" >> "$GITHUB_ENV"
+          echo "LD64=$(xcrun --sdk iphoneos --find ld)" >> "$GITHUB_ENV"
+
+      - name: Build ShelledRuntime and shelled
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew linkRuntime cargoBuildTool -PshelledVersion='${{ needs.meta.outputs.version }}'
+          SHELLED_RUNTIME_DYLIB="$PWD/build/ios/ShelledRuntime.dylib" \
+          SHELLED_ELLEKIT_DYLIB="$PWD/build/cache/ellekit/libellekit.dylib" \
+            cargo build --release --bin shelled --target x86_64-apple-darwin --manifest-path interpreter/Cargo.toml
+          mkdir -p dist
+          cp build/ios/ShelledRuntime.dylib dist/ShelledRuntime.dylib
+          cp build/cache/ellekit/libellekit.dylib dist/libellekit.dylib
+          lipo -create \
+            interpreter/target/release/shelled \
+            interpreter/target/x86_64-apple-darwin/release/shelled \
+            -output dist/shelled-macos
+
+      - name: Upload macOS assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-assets
+          path: dist/*
+          if-no-files-found: error
+
+  build-tool-linux:
+    name: Build shelled (Linux)
+    needs: [meta, build-runtime-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download runtime assets from macOS job
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-assets
+          path: shelled-assets
+
+      - name: Build self-contained shelled binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew cargoBuildTool \
+            -PshelledRuntimeDylib="$GITHUB_WORKSPACE/shelled-assets/ShelledRuntime.dylib" \
+            -PshelledEllekitDylib="$GITHUB_WORKSPACE/shelled-assets/libellekit.dylib"
+          mkdir -p dist
+          cp interpreter/target/release/shelled dist/shelled-linux
+
+      - name: Upload Linux assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [meta, build-runtime-macos, build-tool-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-assets'
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > SHA256SUMS
+          ls -lh
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: ${{ needs.meta.outputs.prerelease == 'true' && format('Shelled nightly ({0})', needs.meta.outputs.version) || format('Shelled {0}', needs.meta.outputs.version) }}
+          body: ${{ needs.meta.outputs.prerelease == 'true' && format('Automated nightly build from `{0}` ({1}).', github.sha, needs.meta.outputs.version) || '' }}
+          files: dist/*
+          generate_release_notes: ${{ needs.meta.outputs.prerelease == 'false' }}
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true

@@ -1,0 +1,35 @@
+[package]
+name = "shelled-interpreter"
+version = "0.1.0"
+edition = "2021"
+description = "ARM64 interpreter for unsigned iOS plugin dylibs (Shelled)"
+license = "GPL-3.0-or-later"
+authors = ["cocobo1"]
+homepage = "https://cocobo1.dev"
+repository = "https://github.com/c0c0b01/shelled"
+readme = "../README.md"
+
+[lib]
+name = "shelled_interpreter"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "shelled"
+path = "src/bin/shelled.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+plist = "1.10"
+tar = "0.4"
+flate2 = "1"
+lzma-rs = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "unwind"

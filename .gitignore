@@ -1,0 +1,20 @@
+build/
+.gradle/
+interpreter/target/
+# Staged Rust static lib (also matched by the *.a rule below).
+ios/Vendor/*.a
+*.app/
+.DS_Store
+*.appex/
+dist/
+target/
+*.a
+.idea/
+*.iml
+.vscode/
+local.properties
+*.tmp
+*~
+# Patched apps / tweak packages used for local testing must never be committed.
+*.ipa
+*.deb

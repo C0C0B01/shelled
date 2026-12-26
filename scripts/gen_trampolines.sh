@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Generates ios/Sources/CShelledBridge/trampolines.inc: a pool of arm64 IMP
+# trampolines that forward (self, _cmd, args...) into the interpreter.
+set -euo pipefail
+N="${1:-2048}"
+echo '// Generated file: arm64 IMP trampolines for guest methods/hooks.'
+echo '// Each stub puts its slot index in x16 and jumps to the common routine,'
+echo '// which calls shelled_invoke_guest_args_fp(interp, guest_addr, x, q, out).'
+echo '// Regenerate with: bash scripts/gen_trampolines.sh > ios/Sources/CShelledBridge/trampolines.inc'
+echo '__asm__('
+echo '".text\n"'
+echo '".p2align 4\n"'
+echo '".globl _shelled_trampoline_common\n"'
+echo '"_shelled_trampoline_common:\n"'
+echo '"adrp x17, _gShelledTrampolineSlots@PAGE\n"'
+echo '"add x17, x17, _gShelledTrampolineSlots@PAGEOFF\n"'
+echo '"add x16, x17, x16, lsl #5\n"'
+echo '"ldr x17, [x16, #16]\n"'
+echo '"cbnz x17, L_shelled_tramp_full\n"'
+# Fast path: no FP/struct args or returns; save only GP regs.
+echo '"sub sp, sp, #0x60\n"'
+echo '"stp x29, x30, [sp, #0x50]\n"'
+echo '"stp x0, x1, [sp, #0x00]\n"'
+echo '"stp x2, x3, [sp, #0x10]\n"'
+echo '"stp x4, x5, [sp, #0x20]\n"'
+echo '"stp x6, x7, [sp, #0x30]\n"'
+echo '"str x8, [sp, #0x40]\n"'
+echo '"ldr x0, [x16, #0]\n"'
+echo '"ldr x1, [x16, #8]\n"'
+echo '"mov x2, sp\n"'
+echo '"mov x3, #9\n"'
+echo '"mov x4, #0\n"'
+echo '"mov x5, #0\n"'
+echo '"mov x6, #0\n"'
+echo '"bl _shelled_invoke_guest_args_fp\n"'
+echo '"ldp x29, x30, [sp, #0x50]\n"'
+echo '"add sp, sp, #0x60\n"'
+echo '"ret\n"'
+# Full path: GP + FP/HFA/struct.
+echo '".p2align 4\n"'
+echo '"L_shelled_tramp_full:\n"'
+echo '"sub sp, sp, #0x130\n"'
+echo '"stp x29, x30, [sp, #0x50]\n"'
+echo '"stp x0, x1, [sp, #0x00]\n"'
+echo '"stp x2, x3, [sp, #0x10]\n"'
+echo '"stp x4, x5, [sp, #0x20]\n"'
+echo '"stp x6, x7, [sp, #0x30]\n"'
+echo '"str x8, [sp, #0x40]\n"'
+echo '"stp q0, q1, [sp, #0xb0]\n"'
+echo '"stp q2, q3, [sp, #0xd0]\n"'
+echo '"stp q4, q5, [sp, #0xf0]\n"'
+echo '"stp q6, q7, [sp, #0x110]\n"'
+echo '"ldr x0, [x16, #0]\n"'
+echo '"ldr x1, [x16, #8]\n"'
+echo '"mov x2, sp\n"'
+echo '"mov x3, #9\n"'
+echo '"add x4, sp, #0xb0\n"'
+echo '"mov x5, #8\n"'
+echo '"add x6, sp, #0x60\n"'
+echo '"bl _shelled_invoke_guest_args_fp\n"'
+echo '"ldr x1, [sp, #0x68]\n"'
+echo '"ldr q0, [sp, #0x70]\n"'
+echo '"ldr q1, [sp, #0x80]\n"'
+echo '"ldr q2, [sp, #0x90]\n"'
+echo '"ldr q3, [sp, #0xa0]\n"'
+echo '"ldp x29, x30, [sp, #0x50]\n"'
+echo '"add sp, sp, #0x130\n"'
+echo '"ret\n"'
+for ((i=0; i<N; i++)); do
+  echo '".p2align 4\n"'
+  echo "\".globl _shelled_tramp_$i\\n\""
+  echo "\"_shelled_tramp_$i:\\n\""
+  echo "\"mov x16, #$i\\n\""
+  echo '"b _shelled_trampoline_common\n"'
+done
+echo '".section __DATA,__const\n"'
+echo '".p2align 3\n"'
+echo '".globl _gShelledTrampolineStubs\n"'
+echo '"_gShelledTrampolineStubs:\n"'
+for ((i=0; i<N; i++)); do
+  echo "\".quad _shelled_tramp_$i\\n\""
+done
+echo ');'
