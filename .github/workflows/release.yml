@@ -58,7 +58,9 @@ jobs:
   build-runtime-macos:
     name: Build runtime (macOS)
     needs: meta
-    runs-on: macos-latest
+    # Intel runner: GitHub's arm64 macOS runners are capacity constrained, and this job was
+    # repeatedly "not acquired by a hosted runner". The build step below works on either architecture.
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -88,16 +90,19 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew linkRuntime cargoBuildTool -PshelledVersion='${{ needs.meta.outputs.version }}'
+          # cargoBuildTool builds shelled for the runner's own CPU; add the other Mac architecture.
+          if [ "$(uname -m)" = "arm64" ]; then other=x86_64-apple-darwin; else other=aarch64-apple-darwin; fi
           SHELLED_RUNTIME_DYLIB="$PWD/build/ios/ShelledRuntime.dylib" \
           SHELLED_ELLEKIT_DYLIB="$PWD/build/cache/ellekit/libellekit.dylib" \
-            cargo build --release --bin shelled --target x86_64-apple-darwin --manifest-path interpreter/Cargo.toml
+            cargo build --release --bin shelled --target "$other" --manifest-path interpreter/Cargo.toml
           mkdir -p dist
           cp build/ios/ShelledRuntime.dylib dist/ShelledRuntime.dylib
           cp build/cache/ellekit/libellekit.dylib dist/libellekit.dylib
           lipo -create \
             interpreter/target/release/shelled \
-            interpreter/target/x86_64-apple-darwin/release/shelled \
+            "interpreter/target/$other/release/shelled" \
             -output dist/shelled-macos
+          lipo -archs dist/shelled-macos
 
       - name: Upload macOS assets
         uses: actions/upload-artifact@v4
