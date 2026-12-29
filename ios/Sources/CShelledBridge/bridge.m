@@ -245,6 +245,15 @@ static inline uint64_t xlate(void *interp, uint64_t val) {
     if (!is_guest_addr(val)) return val;
     uint64_t cached = xlate_cache_lookup(interp, val);
     if (cached) return cached;
+    // Prefilter with the same structural probe the arg path uses so plain
+    // guest data pointers (stack byrefs, ARC slots, buffers) never cross
+    // the FFI boundary. Anything Rust would positively translate is
+    // covered by one of these three checks (cfstring/class page bitsets
+    // or a block-shaped header).
+    if (!guest_may_be_cfstring(interp, val) && !guest_may_be_class(interp, val) &&
+        !guest_arg_needs_xlate(interp, val)) {
+        return val;
+    }
     uint64_t t = shelled_objc_translate_addr(interp, val);
     if (t != val && t != 0) xlate_cache_store(interp, val, t);
     return t;

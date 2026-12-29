@@ -70,7 +70,14 @@ pub struct GuestMemory {
     backing: Backing,
     /// Cached backing pointer (stable for the lifetime of the allocation).
     raw: *mut u8,
+    /// Per-page write generation (4 KiB pages). Bumped by every guest write;
+    /// decoded blocks record the generation of the pages they cover and
+    /// are re-decoded when it changes, so self-modifying code (and any
+    /// guest patching of code/GOT after first execution) runs fresh.
+    code_gen: [u32; CODE_PAGES],
 }
+
+pub const CODE_PAGES: usize = MEM_SIZE >> 12;
 
 #[cfg(target_os = "linux")]
 mod sysmap {
@@ -167,7 +174,7 @@ impl GuestMemory {
             for &candidate in GUEST_BASE_CANDIDATES {
                 if let Some(ptr) = unsafe { sysmap::map_at(candidate, map_len) } {
                     set_guest_base(candidate);
-                    return GuestMemory { backing: Backing::Mmap { ptr }, raw: ptr };
+                    return GuestMemory { backing: Backing::Mmap { ptr }, raw: ptr, code_gen: [0; CODE_PAGES] };
                 }
             }
             // Fixed bases all collided with existing mappings (ASLR varies
@@ -175,7 +182,7 @@ impl GuestMemory {
             // addresses are still real mapped host addresses.
             if let Some((ptr, base)) = unsafe { sysmap::map_anywhere(map_len) } {
                 set_guest_base(base);
-                return GuestMemory { backing: Backing::Mmap { ptr }, raw: ptr };
+                return GuestMemory { backing: Backing::Mmap { ptr }, raw: ptr, code_gen: [0; CODE_PAGES] };
             }
             // Last resort: use a high address that cannot collide with host
             // pointers for internal Vec-backed addresses.
@@ -184,7 +191,7 @@ impl GuestMemory {
         }
         let mut vec = vec![0u8; total];
         let raw = vec.as_mut_ptr();
-        GuestMemory { backing: Backing::Vec { _data: vec }, raw }
+        GuestMemory { backing: Backing::Vec { _data: vec }, raw, code_gen: [0; CODE_PAGES] }
     }
 
     #[inline(always)]
@@ -237,10 +244,30 @@ impl GuestMemory {
         Ok(&self.bytes()[offset..offset + len])
     }
 
+    /// Generation of a page (indexed by page number).
+    #[inline(always)]
+    pub fn page_gen(&self, page: usize) -> u32 {
+        self.code_gen[page & (CODE_PAGES - 1)]
+    }
+
+    /// Record a guest write over the given offset range, bumping affected
+    /// page generations so cached decoded blocks covering those pages are
+    /// invalidated on their next entry.
+    #[inline(always)]
+    pub fn note_write_range(&mut self, offset: usize, len: usize) {
+        let first = offset >> 12;
+        let last = (offset + len.max(1) - 1) >> 12;
+        for p in first..=last {
+            self.code_gen[p & (CODE_PAGES - 1)] =
+                self.code_gen[p & (CODE_PAGES - 1)].wrapping_add(1);
+        }
+    }
+
     #[inline]
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
         self.check_range(offset, bytes.len())?;
         self.bytes_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
+        self.note_write_range(offset, bytes.len());
         Ok(())
     }
 

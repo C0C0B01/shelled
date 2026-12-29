@@ -53,6 +53,7 @@ struct GuestMsgSendEntry {
 #[derive(Clone, Copy, Default)]
 struct GuestMsgNegEntry {
     class: u64,
+    sel: u64,
     epoch: u32,
 }
 
@@ -124,6 +125,9 @@ struct InvokeSaved {
 struct CachedBlock {
     start_off: usize,
     end_off: usize,
+    /// Page-write generations captured when this block was decoded.
+    page_gen: u32,
+    page_gen_last: u32,
     insns: Vec<DecodedInsn>,
     /// Direct chaining to the next sequentially-executed block.
     fallthrough_next: Cell<*const CachedBlock>,
@@ -1158,6 +1162,14 @@ impl Interpreter {
             imp,
             epoch: self.guest_msg_epoch,
         };
+        // A previous failed send may have poisoned the (cls, sel) negative
+        // entry before this method was registered; clear it so the fast
+        // path can be taken.
+        let neg_slot = Self::guest_msg_neg_slot(cls, sel);
+        let neg = self.guest_msg_neg[neg_slot];
+        if neg.epoch == self.guest_msg_epoch && neg.class == cls && neg.sel == sel {
+            self.guest_msg_neg[neg_slot] = GuestMsgNegEntry::default();
+        }
     }
 
     fn invalidate_guest_msg_cache(&mut self) {
@@ -1169,17 +1181,19 @@ impl Interpreter {
     }
 
     #[inline]
-    fn guest_msg_neg_slot(cls: u64) -> usize {
-        let mut h = cls.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 32;
+    fn guest_msg_neg_slot(cls: u64, sel: u64) -> usize {
+        let mut h = cls
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ sel.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        h ^= h >> 29;
         (h as usize) & (GUEST_MSG_NEG_SIZE - 1)
     }
 
     #[inline]
     fn lookup_guest_msg_imp(&mut self, cls: u64, sel: u64) -> Option<u64> {
-        let neg_slot = Self::guest_msg_neg_slot(cls);
+        let neg_slot = Self::guest_msg_neg_slot(cls, sel);
         let neg = self.guest_msg_neg[neg_slot];
-        if neg.epoch == self.guest_msg_epoch && neg.class == cls {
+        if neg.epoch == self.guest_msg_epoch && neg.class == cls && neg.sel == sel {
             return None;
         }
         let mut c = cls;
@@ -1205,6 +1219,7 @@ impl Interpreter {
                 // ancestry is pure host classes and stays that way.
                 self.guest_msg_neg[neg_slot] = GuestMsgNegEntry {
                     class: cls,
+                    sel,
                     epoch: self.guest_msg_epoch,
                 };
                 return None;
@@ -1212,6 +1227,7 @@ impl Interpreter {
             if sup == 0 || sup == c {
                 self.guest_msg_neg[neg_slot] = GuestMsgNegEntry {
                     class: cls,
+                    sel,
                     epoch: self.guest_msg_epoch,
                 };
                 return None;
@@ -2153,6 +2169,7 @@ impl Interpreter {
                     _ => std::ptr::write_unaligned(p as *mut u64, value.to_le()),
                 }
             }
+            self.mem.note_write_range(off, size);
             return Ok(());
         }
         Self::check_host_addr(addr)?;
@@ -2181,6 +2198,7 @@ impl Interpreter {
                     let base = self.mem.bytes_mut().as_mut_ptr();
                     std::ptr::copy(base.add(soff), base.add(doff), n);
                 }
+                self.mem.note_write_range(doff, n);
                 return Ok(());
             }
             return Err(format!("guest memory fault in memcpy ({dst:#x}, {src:#x}, {n})"));
@@ -2240,6 +2258,7 @@ impl Interpreter {
                     len,
                 );
             }
+            self.mem.note_write_range(off, len);
             return Ok(());
         }
         Self::check_host_addr(addr)?;
@@ -2659,13 +2678,22 @@ impl Interpreter {
         (h >> 52) as usize & (BLOCK_CACHE_SETS - 1)
     }
 
+    /// True when no write touched the guest pages this decoded block
+    /// covers since it was decoded. Guards all cached block pointers
+    /// (direct lookups, fallthrough links, branch-target memos).
+    #[inline(always)]
+    fn block_valid(&self, b: &CachedBlock) -> bool {
+        self.mem.page_gen(b.start_off >> 12) == b.page_gen
+            && self.mem.page_gen(b.end_off.saturating_sub(1) >> 12) == b.page_gen_last
+    }
+
     #[inline(always)]
     fn get_cached_block(&mut self, off: usize) -> *const CachedBlock {
         let set = Self::block_cache_set(off);
         let base = set * BLOCK_CACHE_WAYS;
         for w in 0..BLOCK_CACHE_WAYS {
             if let Some(b) = self.ir_cache[base + w].as_ref() {
-                if b.start_off == off {
+                if b.start_off == off && self.block_valid(b) {
                     b.referenced.set(1);
                     return Rc::as_ptr(b);
                 }
@@ -2786,6 +2814,8 @@ impl Interpreter {
         let block = Rc::new(CachedBlock {
             start_off: off,
             end_off: cur,
+            page_gen: self.mem.page_gen(off >> 12),
+            page_gen_last: self.mem.page_gen(cur.saturating_sub(1) >> 12),
             insns,
             fallthrough_next: Cell::new(std::ptr::null()),
             branch_target_off: [Cell::new(u32::MAX), Cell::new(u32::MAX)],
@@ -2923,7 +2953,7 @@ impl Interpreter {
                         return Ok(());
                     }
                     let next = fallthrough_next.get();
-                    if !next.is_null() {
+                    if !next.is_null() && self.block_valid(unsafe { &*next }) {
                         block_ptr = next;
                     } else {
                         let next = self.get_cached_block(end_off);
@@ -2941,10 +2971,18 @@ impl Interpreter {
                     continue;
                 }
                 let target_off = off as u32;
-                let next = if branch_target_off[0].get() == target_off {
-                    branch_target_ptr[0].get()
-                } else if branch_target_off[1].get() == target_off {
-                    branch_target_ptr[1].get()
+                let p0 = branch_target_ptr[0].get();
+                let p1 = branch_target_ptr[1].get();
+                let next = if branch_target_off[0].get() == target_off
+                    && !p0.is_null()
+                    && self.block_valid(unsafe { &*p0 })
+                {
+                    p0
+                } else if branch_target_off[1].get() == target_off
+                    && !p1.is_null()
+                    && self.block_valid(unsafe { &*p1 })
+                {
+                    p1
                 } else {
                     let next = self.get_cached_block(off);
                     branch_target_off[1].set(target_off);
@@ -4537,6 +4575,7 @@ impl Interpreter {
                     if let Some(off) = to_offset(dst) {
                         self.mem.check_range(off, n)?;
                         self.mem.bytes_mut()[off..off + n].fill(val);
+                        self.mem.note_write_range(off, n);
                     } else {
                         Self::check_host_addr(dst)?;
                         unsafe {
