@@ -9,6 +9,11 @@ fn place(it: &mut Interpreter, offset: usize, words: &[u32]) {
 }
 
 fn main() {
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "WARNING: bench compiled without optimizations (dev profile); \
+         numbers are meaningless. Run with: cargo run --release --example bench_perf"
+    );
     let iters: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(5_000_000);
     let rounds: u64 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(20);
     let mut it = Interpreter::new();
@@ -81,5 +86,48 @@ fn main() {
         total3,
         insns3 as f64 / 1e6,
         insns3 as f64 / elapsed3.as_secs_f64() / 1e6
+    );
+
+    // Call/ret pattern: one BL to a tiny leaf per iteration. Exercises the
+    // block-to-block transition path (LR write, decode-cache lookup for two
+    // blocks, fallthrough chaining) that the loop/straight patterns skip.
+    place(&mut it, 0x30000, &[0x9100_0400, 0xD65F_03C0]); // add x0,x0,#1 ; ret
+    let leaf_addr = 0x30000u64;
+    let main_addr = 0x30100u64;
+    let bl_from = main_addr + 8; // after prologue + movz
+    // bl leaf: imm26 = (leaf - bl_from) / 4
+    let bl_imm = ((leaf_addr as i64 - bl_from as i64) / 4) & 0x3FF_FFFF;
+    let bl_word = (0x9400_0000u64 | (bl_imm as u64 & 0x03FF_FFFF)) as u32;
+    let iters2 = 20_000u64;
+    let movz = 0xD280_0000u32 | (((iters2 & 0xFFFF) as u32) << 5) | 1;
+    place(
+        &mut it,
+        main_addr as usize,
+        &[
+            0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+            movz,        // movz x1, #iters2
+            bl_word,     // bl leaf
+            0xF100_0421, // subs x1, x1, #1
+            0x54FF_FFC1, // b.ne back to bl (2 insns up)
+            0xAA01_03E0, // mov x0, x1
+            0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+            0xD65F_03C0, // ret
+        ],
+    );
+    let _ = it.call_function(to_guest(main_addr as usize), &[0]).unwrap();
+    let start4 = Instant::now();
+    let mut total4 = 0u64;
+    for _ in 0..2_000 {
+        total4 = total4
+            .wrapping_add(it.call_function(to_guest(main_addr as usize), &[0]).unwrap());
+    }
+    let elapsed4 = start4.elapsed();
+    let insns4 = 2_000 * iters2 * 3; // bl, subs, b.ne per iteration
+    println!(
+        "calls: {:?} total={} guest_insns~{:.2}M  {:.2} Minsn/s",
+        elapsed4,
+        total4,
+        insns4 as f64 / 1e6,
+        insns4 as f64 / elapsed4.as_secs_f64() / 1e6
     );
 }

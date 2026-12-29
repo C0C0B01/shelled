@@ -36,6 +36,10 @@
 
 #import "shelled_bridge.h"
 #import <Foundation/Foundation.h>
+
+// ShelledRuntime.m (same dylib): surfaces guest failures as a non-blocking
+// alert with a disable toggle instead of failing silently.
+extern void ShelledRuntimeReportError(const char *msg);
 #import <Block.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -2044,6 +2048,7 @@ static const char *g_hn_msHookMessageEx = NULL;
 static const char *g_hn_msHookFunction = NULL;
 static const char *g_hn_msHookMemory = NULL;
 static const char *g_hn_lhHookFunctions = NULL;
+static const char *g_hn_makeBlock = NULL;
 
 static inline uint64_t wrap_guest_callback(void *interp, uint64_t ptr, int full_abi) {
     if (!ptr || !is_guest_addr(ptr)) return ptr;
@@ -2259,6 +2264,13 @@ static uint64_t host_bridge(void *ctx, void *interp, const char *name, ShelledGu
     if (name == g_hn_lhHookFunctions) goto L_lhHookFunctions;
 
     // ---- internal loader/registration callbacks (not guest symbols) ----
+    // make_block is hit once per guest-block materialization, so learn its
+    // name pointer and check it before the internal strcmp chain.
+    if (name == g_hn_makeBlock ||
+        (g_hn_makeBlock == NULL && strcmp(name, "shelled_internal_objc_make_block") == 0)) {
+        g_hn_makeBlock = name;
+        return UVAL(make_host_block(interp, x[0], x[1]));
+    }
     if (strcmp(name, "shelled_internal_host_dlsym") == 0) {
         NSString *holder = nil;
         const char *sym = string_any_cstr(interp, x[0], &holder);
@@ -2596,6 +2608,7 @@ static uint64_t host_bridge(void *ctx, void *interp, const char *name, ShelledGu
         return count;
     }
     if (strcmp(name, "shelled_internal_objc_make_block") == 0) {
+        // Reached only before the name pointer is learned.
         return UVAL(make_host_block(interp, x[0], x[1]));
     }
 
@@ -2950,9 +2963,14 @@ static uint64_t host_bridge(void *ctx, void *interp, const char *name, ShelledGu
         }
         void *call_fn = (void *)fn;
         if (sig_has_imp && sig_imp && sig_method && sig_types &&
-            method_getImplementation(sig_method) == sig_imp &&
-            method_getTypeEncoding(sig_method) == sig_types &&
             !imp_is_forwarding(sig_imp)) {
+            // Trust the sig-cache epoch instead of revalidating through
+            // method_getImplementation/method_getTypeEncoding here: every
+            // known IMP-mutation path (method_setImplementation,
+            // method_exchangeImplementations, class_replaceMethod,
+            // class_addMethod, hook installers) bumps g_sig_epoch, which
+            // discards stale entries on the next send. The two runtime
+            // lookups previously cost more than the cache saved.
             call_fn = (void *)sig_imp;
         }
         if (had_sig && !sig_full_abi) {
@@ -3734,7 +3752,29 @@ static uint64_t host_bridge(void *ctx, void *interp, const char *name, ShelledGu
         return shelled_guest_write_cstr(interp, err ?: "");
     }
 
-    NSLog(@"[shelled] unhandled bridge symbol '%s' (x0=%llx)", name, (unsigned long long)x[0]);
+    // Unregistered symbol: surface it once per symbol (not per call) so a
+    // guest looping on a missing import cannot spam alerts or freeze.
+    {
+        static char g_unhandled_learned[64][64];
+        static size_t g_unhandled_count = 0;
+        size_t len = strnlen(name, 63);
+        BOOL known = NO;
+        for (size_t i = 0; i < g_unhandled_count && i < 64; i++) {
+            if (memcmp(g_unhandled_learned[i], name, len + 1) == 0) {
+                known = YES;
+                break;
+            }
+        }
+        if (!known && g_unhandled_count < 64) {
+            memcpy(g_unhandled_learned[g_unhandled_count++], name, len + 1);
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "symbol '%s' is not registered with the interpreter "
+                     "(guest call returned 0)", name);
+            ShelledRuntimeReportError(msg);
+        }
+        NSLog(@"[shelled] unhandled bridge symbol '%s' (x0=%llx)", name, (unsigned long long)x[0]);
+    }
     return 0;
 }
 

@@ -29,6 +29,7 @@ void shelled_destroy(void *handle);
 // already registered. Tweaks call this instead of shelled_init().
 void *shelled_default_interpreter(void);
 void shelled_set_log_fn(void *handle, ShelledLogFn cb, void *ctx);
+void shelled_set_error_fn(void *handle, ShelledLogFn cb, void *ctx);
 void shelled_set_class_resolver(void *handle, ShelledClassResolverFn cb, void *ctx);
 
 uint64_t shelled_register_callback(void *handle, const char *name, void *ctx, ShelledBridgeFn cb);

@@ -318,6 +318,7 @@ val linkRuntime = tasks.register<Exec>("linkRuntime") {
             "-lellekit",
             "-L", "${sdkDir.absolutePath}/usr/lib", "-lobjc", "-lSystem",
             "-framework", "Foundation",
+            "-framework", "UIKit",
         )
     )
 }

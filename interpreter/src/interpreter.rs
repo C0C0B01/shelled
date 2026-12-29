@@ -220,6 +220,23 @@ enum DecodedOp {
     FpCsel { rd: u8, rn: u8, rm: u8, cond: u8, is_double: u8 },
     FpCmp { rn: u8, rm: u8, is_double: u8, zero: u8 },
     FpGp { rd: u8, rn: u8, opcode: u8, flags: u8 },
+    /// Advanced SIMD integer vector add/sub (three-same), all lane widths
+    /// (8B/16B, 4H/8H, 2S/4S, 2D). `sub` selects SUB; `size` is the lane
+    /// log2 width (0..3); `q` selects the 128-bit form.
+    VecIntArith { rd: u8, rn: u8, rm: u8, sub: bool, size: u8, q: bool },
+    /// Advanced SIMD integer vector multiply (three-same); sizes 0..2.
+    VecMul { rd: u8, rn: u8, rm: u8, size: u8, q: bool },
+    /// EXT byte extract: `imm` bytes from the concatenation of Rn:Rn(rm)
+    /// (16B vectors for q, 8B vectors otherwise; decode restricts q=0 to
+    /// imm < 8).
+    VecExt { rd: u8, rn: u8, rm: u8, imm: u8, q: bool },
+    /// DUP (general): broadcast a GPR into vector lanes (`lane_bytes` is
+    /// 1, 2, 4 or 8, `q` selects full 128-bit vs low 64-bit).
+    VecDupGen { rd: u8, rn: u8, lane_bytes: u8, q: bool },
+    /// Permute family: kind 0=ZIP1, 1=ZIP2, 2=UZP1, 3=UZP2; `size` 0..2.
+    VecPerm { rd: u8, rn: u8, rm: u8, kind: u8, size: u8, q: bool },
+    /// Vector compare: kind 0=CMGT(signed), 1=CMGE(signed), 2=CMEQ; `size` 0..2.
+    VecCmp { rd: u8, rn: u8, rm: u8, kind: u8, size: u8, q: bool },
     /// Advanced SIMD logical register ops: 0=AND, 1=BIC, 2=ORR (MOV alias),
     /// 3=ORN, 4=EOR. `flags` bit 0 selects the 128-bit (Q=1) form.
     VecLogical { rd: u8, rn: u8, rm: u8, op: u8, flags: u8 },
@@ -723,6 +740,115 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
             flags,
         }, false);
     }
+    // Advanced SIMD integer vector add/sub (three-same), all lane widths.
+    // ADD is U=0, SUB is U=1 with the same opcode bits; the mask keeps
+    // bit21 (the fixed "1" of the three-same layout) and the opcode field.
+    if i & 0x9F20_FC00 == 0x0E20_8400 {
+        let q = i & (1 << 30) != 0;
+        let size = ((i >> 22) & 3) as u8;
+        if size == 3 && !q {
+            // 1D form uses a different prefix (0Q111101...) in practice;
+            // anything else here is not a supported lane layout.
+            return (DecodedOp::Raw(i), false);
+        }
+        return (DecodedOp::VecIntArith {
+            rd: (i & 0x1F) as u8,
+            rn: ((i >> 5) & 0x1F) as u8,
+            rm: ((i >> 16) & 0x1F) as u8,
+            sub: i & (1 << 29) != 0,
+            size,
+            q,
+        }, false);
+    }
+    // Advanced SIMD integer vector multiply (three-same): U=0, opcode 100111.
+    if i & 0xBF20_FC00 == 0x0E20_9C00 {
+        let size = ((i >> 22) & 3) as u8;
+        if size == 3 {
+            return (DecodedOp::Raw(i), false);
+        }
+        return (DecodedOp::VecMul {
+            rd: (i & 0x1F) as u8,
+            rn: ((i >> 5) & 0x1F) as u8,
+            rm: ((i >> 16) & 0x1F) as u8,
+            size,
+            q: i & (1 << 30) != 0,
+        }, false);
+    }
+    // EXT (byte extract): imm4 occupies bits 14..11 (excluded from mask).
+    if i & 0xBF20_8400 == 0x2E00_0000 {
+        let q = i & (1 << 30) != 0;
+        let imm = ((i >> 11) & 0xF) as u8;
+        if ((i >> 22) & 3) != 0 || (!q && imm >= 8) {
+            return (DecodedOp::Raw(i), false);
+        }
+        return (DecodedOp::VecExt {
+            rd: (i & 0x1F) as u8,
+            rn: ((i >> 5) & 0x1F) as u8,
+            rm: ((i >> 16) & 0x1F) as u8,
+            imm,
+            q,
+        }, false);
+    }
+    // DUP (general): imm5 in bits 20..16 is the lane byte count (1/2/4/8).
+    if i & 0xBF20_FC00 == 0x0E00_0C00 {
+        let imm5 = (i >> 16) & 0x1F;
+        let q = i & (1 << 30) != 0;
+        if ((i >> 22) & 3) != 0
+            || !matches!(imm5, 1 | 2 | 4 | 8)
+            || (imm5 == 8 && !q)
+        {
+            return (DecodedOp::Raw(i), false);
+        }
+        return (DecodedOp::VecDupGen {
+            rd: (i & 0x1F) as u8,
+            rn: ((i >> 5) & 0x1F) as u8,
+            lane_bytes: imm5 as u8,
+            q,
+        }, false);
+    }
+    // Permute family: ZIP1/ZIP2/UZP1/UZP2.
+    let perm = match i & 0xBF20_FC00 {
+        0x0E00_3800 => Some(0u8), // ZIP1
+        0x0E00_7800 => Some(1),   // ZIP2
+        0x0E00_1800 => Some(2),   // UZP1
+        0x0E00_5800 => Some(3),   // UZP2
+        _ => None,
+    };
+    if let Some(kind) = perm {
+        let size = ((i >> 22) & 3) as u8;
+        if size == 3 {
+            return (DecodedOp::Raw(i), false);
+        }
+        return (DecodedOp::VecPerm {
+            rd: (i & 0x1F) as u8,
+            rn: ((i >> 5) & 0x1F) as u8,
+            rm: ((i >> 16) & 0x1F) as u8,
+            kind,
+            size,
+            q: i & (1 << 30) != 0,
+        }, false);
+    }
+    // Vector integer compares: CMGT / CMGE (signed) and CMEQ.
+    let cmp = match i & 0xBF20_FC00 {
+        0x0E20_3400 => Some(0u8), // CMGT
+        0x0E20_3C00 => Some(1),   // CMGE
+        0x2E20_8C00 => Some(2),   // CMEQ (U=1)
+        _ => None,
+    };
+    if let Some(kind) = cmp {
+        let size = ((i >> 22) & 3) as u8;
+        if size == 3 {
+            return (DecodedOp::Raw(i), false);
+        }
+        return (DecodedOp::VecCmp {
+            rd: (i & 0x1F) as u8,
+            rn: ((i >> 5) & 0x1F) as u8,
+            rm: ((i >> 16) & 0x1F) as u8,
+            kind,
+            size,
+            q: i & (1 << 30) != 0,
+        }, false);
+    }
     // Advanced SIMD vector logical (register), including `mov Vd.16b, Vn.16b`.
     if i & 0x9F00_FC00 == 0x0E00_1C00 {
         let raw_op = ((i >> 21) & 7) as u8;
@@ -952,6 +1078,9 @@ fn recognize_stub(mem: &[u8], target_off: usize) -> Option<(u8, u32)> {
 
 pub struct Interpreter {
     pub mem: GuestMemory,
+    /// Per-instance FFI lock (see InterpGuard). One mutex per interpreter
+    /// so independent instances never serialize against each other.
+    pub(crate) lock: std::sync::Mutex<()>,
     pub regs: [u64; 31],
     pub sp: u64,
     pub pc: u64,
@@ -977,6 +1106,9 @@ pub struct Interpreter {
     scratch_cstr: Option<CString>,
     pub log_lines: Vec<String>,
     log_fn: Option<(HostLogFn, *mut core::ffi::c_void)>,
+    /// Host callback invoked on every `set_error` so the runtime can surface
+    /// guest failures visibly (alert, UI banner) instead of failing silently.
+    error_fn: Option<(HostLogFn, *mut core::ffi::c_void)>,
     class_resolver: Option<(HostClassResolverFn, *mut core::ffi::c_void)>,
     pub objc_classes: Vec<ObjCClass>,
     pub objc_protocols: HashMap<String, u64>,
@@ -1015,6 +1147,10 @@ pub struct Interpreter {
     /// Persistent host C strings for ObjC metadata passed to runtime APIs
     /// (some runtime method lists retain the type-encoding pointer).
     host_cstr_cache: HashMap<String, CString>,
+    /// Interpreter-lifetime cache for process-global symbol resolutions
+    /// (host dlsym results, ObjC class provider results). Local image
+    /// symbols must never be cached here: they are image-relative.
+    pub(crate) global_resolve_cache: HashMap<String, u64>,
     /// Guest `dispatch_once_t` addresses that have already run.
     pub dispatch_once_done: HashSet<u64>,
     /// Direct-mapped hot cache of completed dispatch_once predicates.
@@ -1047,6 +1183,7 @@ impl Interpreter {
     pub fn new() -> Self {
         Interpreter {
             mem: GuestMemory::new(),
+            lock: std::sync::Mutex::new(()),
             regs: [0; 31],
             sp: 0,
             pc: 0,
@@ -1064,6 +1201,7 @@ impl Interpreter {
             scratch_cstr: None,
             log_lines: Vec::new(),
             log_fn: None,
+            error_fn: None,
             class_resolver: None,
             objc_classes: Vec::new(),
             objc_protocols: HashMap::new(),
@@ -1085,6 +1223,7 @@ impl Interpreter {
             objc_class_by_name: HashMap::new(),
             guest_cstr_cache: HashMap::new(),
             host_cstr_cache: HashMap::new(),
+            global_resolve_cache: HashMap::new(),
             dispatch_once_done: HashSet::new(),
             dispatch_once_hot: [0; DISPATCH_ONCE_HOT_SIZE],
             translation_cache: vec![(0, 0); TRANS_CACHE_SIZE],
@@ -1151,7 +1290,7 @@ impl Interpreter {
 
     /// Record a guest-implemented method for the objc_msgSend fast path.
     pub fn cache_guest_method(&mut self, cls: u64, sel: u64, imp: u64) {
-        let Some(off) = to_offset(imp) else { return };
+        let Some(off) = self.mem.off(imp) else { return };
         if cls == 0 || sel == 0 || off >= crate::memory::BRIDGE_OFFSET {
             return;
         }
@@ -1252,7 +1391,7 @@ impl Interpreter {
             return true;
         }
         // Guest cfstrings/blocks etc. need host translation; take the normal path.
-        if to_offset(receiver).is_some() {
+        if self.mem.off(receiver).is_some() {
             return false;
         }
         let Some(class_fn) = self.bridge.host_object_class else {
@@ -1283,11 +1422,11 @@ impl Interpreter {
         for r in &mut self.regs[9..19] {
             *r = 0;
         }
-        self.regs[30] = to_guest(RETURN_SENTINEL_OFFSET);
-        if saved_sp != 0 && to_offset(saved_sp).is_some() {
+        self.regs[30] = self.mem.addr(RETURN_SENTINEL_OFFSET);
+        if saved_sp != 0 && self.mem.off(saved_sp).is_some() {
             self.sp = saved_sp.wrapping_sub(0x200) & !0xF;
         } else {
-            self.sp = to_guest(STACK_TOP - 16).wrapping_sub(0x200) & !0xF;
+            self.sp = self.mem.addr(STACK_TOP - 16).wrapping_sub(0x200) & !0xF;
         }
         self.pc = imp;
         self.run_depth += 1;
@@ -1344,7 +1483,7 @@ impl Interpreter {
 
     #[inline(always)]
     fn slot_read(&self, addr: u64) -> u64 {
-        if let Some(off) = to_offset(addr) {
+        if let Some(off) = self.mem.off(addr) {
             self.mem.read_u64(off).unwrap_or(0)
         } else if addr != 0 {
             unsafe { u64::from_le(std::ptr::read_unaligned(addr as *const u64)) }
@@ -1355,7 +1494,7 @@ impl Interpreter {
 
     #[inline(always)]
     fn slot_write(&mut self, addr: u64, val: u64) {
-        if let Some(off) = to_offset(addr) {
+        if let Some(off) = self.mem.off(addr) {
             let _ = self.mem.write_u64(off, val);
         } else if addr != 0 {
             unsafe { std::ptr::write_unaligned(addr as *mut u64, val.to_le()) }
@@ -1368,13 +1507,13 @@ impl Interpreter {
     fn handle_store_strong(&mut self) {
         let loc = self.regs[0];
         let raw_obj = self.regs[1];
-        let dst_is_guest = to_offset(loc).is_some();
+        let dst_is_guest = self.mem.off(loc).is_some();
         let obj = if raw_obj != 0 {
             // Storing a guest pointer (cfstring/block/class) into guest
             // memory must keep it as a guest pointer; translation happens
             // when it crosses into the host. Only host destinations (e.g.
             // ivars of host-backed guest objects) need a translated object.
-            if dst_is_guest && to_offset(raw_obj).is_some() {
+            if dst_is_guest && self.mem.off(raw_obj).is_some() {
                 raw_obj
             } else {
                 crate::objc::translate_for_host(self, raw_obj)
@@ -1384,7 +1523,7 @@ impl Interpreter {
         };
         let prev = self.slot_read(loc);
         if prev != obj {
-            if obj != 0 && to_offset(obj).is_none() {
+            if obj != 0 && self.mem.off(obj).is_none() {
                 if self.host_retain_addr == 0 {
                     if let Some(BridgeKind::NativeAddr(a)) = self.bridge.lookup("objc_retain") {
                         self.host_retain_addr = *a;
@@ -1395,7 +1534,7 @@ impl Interpreter {
                 }
             }
             self.slot_write(loc, obj);
-            if prev != 0 && to_offset(prev).is_none() {
+            if prev != 0 && self.mem.off(prev).is_none() {
                 if self.host_release_addr == 0 {
                     if let Some(BridgeKind::NativeAddr(a)) = self.bridge.lookup("objc_release") {
                         self.host_release_addr = *a;
@@ -1583,9 +1722,8 @@ impl Interpreter {
     }
 
     #[inline(always)]
-    fn page_index(guest: u64) -> Option<(usize, u64)> {
-        let base = crate::memory::guest_base();
-        let off = guest.wrapping_sub(base) as usize;
+    fn page_index(&self, guest: u64) -> Option<(usize, u64)> {
+        let off = guest.wrapping_sub(self.mem.base()) as usize;
         if off >= crate::memory::MEM_SIZE {
             return None;
         }
@@ -1595,7 +1733,7 @@ impl Interpreter {
 
     #[inline(always)]
     pub fn has_cfstring_page(&self, guest: u64) -> bool {
-        Self::page_index(guest)
+        Self::page_index(self, guest)
             .map(|(word, bit)| self.cfstring_pages.get(word).map_or(false, |w| w & bit != 0))
             .unwrap_or(false)
     }
@@ -1625,14 +1763,14 @@ impl Interpreter {
 
     #[inline(always)]
     pub fn has_class_page(&self, guest: u64) -> bool {
-        Self::page_index(guest)
+        Self::page_index(self, guest)
             .map(|(word, bit)| self.objc_class_pages.get(word).map_or(false, |w| w & bit != 0))
             .unwrap_or(false)
     }
 
     #[inline(always)]
     pub fn mark_class_page(&mut self, guest: u64) {
-        if let Some((word, bit)) = Self::page_index(guest) {
+        if let Some((word, bit)) = Self::page_index(self, guest) {
             if let Some(w) = self.objc_class_pages.get_mut(word) {
                 if *w & bit == 0 {
                     *w |= bit;
@@ -1644,7 +1782,7 @@ impl Interpreter {
 
     #[inline(always)]
     pub fn mark_cfstring_page(&mut self, guest: u64) {
-        if let Some((word, bit)) = Self::page_index(guest) {
+        if let Some((word, bit)) = Self::page_index(self, guest) {
             if let Some(w) = self.cfstring_pages.get_mut(word) {
                 if *w & bit == 0 {
                     *w |= bit;
@@ -1656,14 +1794,14 @@ impl Interpreter {
 
     #[inline(always)]
     pub fn has_global_block_page(&self, guest: u64) -> bool {
-        Self::page_index(guest)
+        Self::page_index(self, guest)
             .map(|(word, bit)| self.global_block_pages.get(word).map_or(false, |w| w & bit != 0))
             .unwrap_or(false)
     }
 
     #[inline(always)]
     pub fn mark_global_block_page(&mut self, guest: u64) {
-        if let Some((word, bit)) = Self::page_index(guest) {
+        if let Some((word, bit)) = Self::page_index(self, guest) {
             if let Some(w) = self.global_block_pages.get_mut(word) {
                 if *w & bit == 0 {
                     *w |= bit;
@@ -1690,6 +1828,19 @@ impl Interpreter {
             msg
         };
         self.last_error = CString::new(clean).ok();
+        if let Some((cb, ctx)) = self.error_fn {
+            if let Some(c) = &self.last_error {
+                let bytes = c.as_bytes();
+                // Trim the trailing NUL for the string-view callback.
+                cb(ctx, bytes.as_ptr(), bytes.len().saturating_sub(1));
+            }
+        }
+    }
+
+    /// Register a host callback invoked on every interpreter error
+    /// (same signature as the log callback: (ctx, utf8 ptr, len)).
+    pub fn set_error_fn(&mut self, cb: Option<(HostLogFn, *mut core::ffi::c_void)>) {
+        self.error_fn = cb;
     }
 
     pub fn scratch(&mut self, s: String) -> *const core::ffi::c_char {
@@ -1835,7 +1986,7 @@ impl Interpreter {
                 if total >= need_total && ((h + GUEST_ALLOC_HEADER) & align_mask) == 0 {
                     self.alloc_bin_remove(h, total);
                     self.write_alloc_header(h, payload_size, total, false, prev_total);
-                    return Ok(to_guest(h + GUEST_ALLOC_HEADER));
+                    return Ok(self.mem.addr(h + GUEST_ALLOC_HEADER));
                 }
                 h = next;
             }
@@ -1871,19 +2022,19 @@ impl Interpreter {
         self.write_alloc_header(header_off, payload_size, need_total, false, prev_total);
         self.heap_ptr = end;
         self.heap_last_header = header_off;
-        Ok(to_guest(header_off + GUEST_ALLOC_HEADER))
+        Ok(self.mem.addr(header_off + GUEST_ALLOC_HEADER))
     }
 
     fn guest_alloc_zeroed(&mut self, size: usize, align: usize) -> Result<u64, String> {
         let payload_size = size.max(1);
         let addr = self.guest_alloc(size, align)?;
-        let off = to_offset(addr).unwrap();
+        let off = self.mem.off(addr).unwrap();
         self.mem.bytes_mut()[off..off + payload_size].fill(0);
         Ok(addr)
     }
 
     pub fn guest_free(&mut self, addr: u64) {
-        let Some(off) = to_offset(addr) else { return };
+        let Some(off) = self.mem.off(addr) else { return };
         if off < GUEST_ALLOC_HEADER {
             return;
         }
@@ -1931,7 +2082,7 @@ impl Interpreter {
         if old == 0 {
             return self.guest_alloc(new_size, 16);
         }
-        let Some(off) = to_offset(old) else {
+        let Some(off) = self.mem.off(old) else {
             return self.guest_alloc(new_size, 16);
         };
         if off < GUEST_ALLOC_HEADER {
@@ -2126,7 +2277,7 @@ impl Interpreter {
 
     #[inline(always)]
     fn ld(&self, addr: u64, size: usize) -> Result<u64, String> {
-        if let Some(off) = to_offset(addr) {
+        if let Some(off) = self.mem.off(addr) {
             if size == 0 || size > 8 {
                 return Err("bad load size".to_string());
             }
@@ -2156,7 +2307,7 @@ impl Interpreter {
 
     #[inline(always)]
     fn st(&mut self, addr: u64, size: usize, value: u64) -> Result<(), String> {
-        if let Some(off) = to_offset(addr) {
+        if let Some(off) = self.mem.off(addr) {
             if size == 0 || size > 8 {
                 return Err("bad store size".to_string());
             }
@@ -2192,7 +2343,7 @@ impl Interpreter {
         if n == 0 {
             return Ok(());
         }
-        if let (Some(doff), Some(soff)) = (to_offset(dst), to_offset(src)) {
+        if let (Some(doff), Some(soff)) = (self.mem.off(dst), self.mem.off(src)) {
             if doff + n <= self.mem.len() && soff + n <= self.mem.len() {
                 unsafe {
                     let base = self.mem.bytes_mut().as_mut_ptr();
@@ -2203,7 +2354,7 @@ impl Interpreter {
             }
             return Err(format!("guest memory fault in memcpy ({dst:#x}, {src:#x}, {n})"));
         }
-        if to_offset(dst).is_none() && to_offset(src).is_none() {
+        if self.mem.off(dst).is_none() && self.mem.off(src).is_none() {
             Self::check_host_addr(dst)?;
             Self::check_host_addr(src)?;
             unsafe {
@@ -2227,7 +2378,7 @@ impl Interpreter {
         if len > 16 {
             return Err("ld_small size > 16".to_string());
         }
-        if let Some(off) = to_offset(addr) {
+        if let Some(off) = self.mem.off(addr) {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.mem.raw_ptr().add(off),
@@ -2250,7 +2401,7 @@ impl Interpreter {
         if len > 16 {
             return Err("st_small size > 16".to_string());
         }
-        if let Some(off) = to_offset(addr) {
+        if let Some(off) = self.mem.off(addr) {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
@@ -2269,7 +2420,7 @@ impl Interpreter {
     }
 
     fn st_bytes(&mut self, addr: u64, bytes: &[u8]) -> Result<(), String> {
-        if let Some(off) = to_offset(addr) {
+        if let Some(off) = self.mem.off(addr) {
             return self.mem.write(off, bytes);
         }
         Self::check_host_addr(addr)?;
@@ -2281,7 +2432,7 @@ impl Interpreter {
 
     /// Read a NUL-terminated string from guest or host memory.
     fn read_cstr_any(&self, addr: u64) -> Result<String, String> {
-        if to_offset(addr).is_some() {
+        if self.mem.off(addr).is_some() {
             return self.mem.read_cstr(addr);
         }
         Self::check_host_addr(addr)?;
@@ -2291,7 +2442,7 @@ impl Interpreter {
     }
 
     fn cstr_len_any(&self, addr: u64) -> Result<usize, String> {
-        if let Some(off) = to_offset(addr) {
+        if let Some(off) = self.mem.off(addr) {
             let avail = self.mem.len() - off;
             let bytes = self.mem.read(off, avail.min(1 << 20))?;
             return Ok(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));
@@ -2317,7 +2468,7 @@ impl Interpreter {
     fn run_loop_inner(&mut self) -> StepResult {
         let mut budget = self.max_steps;
         loop {
-            let Some(off) = to_offset(self.pc) else {
+            let Some(off) = self.mem.off(self.pc) else {
                 // Guest called a host function pointer directly (registered
                 // native symbol, host block invoke, etc.).
                 let lr = self.regs[30];
@@ -2492,12 +2643,12 @@ impl Interpreter {
             self.regs = [0; 31];
             self.v = [0; 32];
         }
-        self.sp = to_guest(STACK_TOP - 16);
+        self.sp = self.mem.addr(STACK_TOP - 16);
         self.nzcv = NZCV_Z;
         for (i, a) in args.iter().take(8).enumerate() {
             self.regs[i] = *a;
         }
-        self.regs[30] = to_guest(RETURN_SENTINEL_OFFSET);
+        self.regs[30] = self.mem.addr(RETURN_SENTINEL_OFFSET);
         self.pc = addr;
         let result = self.run_loop();
         let ret = self.regs[0];
@@ -2539,13 +2690,13 @@ impl Interpreter {
             }
         }
         let saved_sp = saved.as_ref().map(|s| s.sp).unwrap_or(0);
-        let base_sp = if !nested || saved_sp == 0 || to_offset(saved_sp).is_none() {
-            to_guest(STACK_TOP - 16)
+        let base_sp = if !nested || saved_sp == 0 || self.mem.off(saved_sp).is_none() {
+            self.mem.addr(STACK_TOP - 16)
         } else {
             saved_sp
         };
         self.sp = base_sp.wrapping_sub(0x200) & !0xF;
-        self.regs[30] = to_guest(RETURN_SENTINEL_OFFSET);
+        self.regs[30] = self.mem.addr(RETURN_SENTINEL_OFFSET);
         self.pc = addr;
         let result = self.run_loop();
         let out = GuestCallResult {
@@ -2600,13 +2751,13 @@ impl Interpreter {
             }
         }
         let saved_sp = saved.as_ref().map(|s| s.sp).unwrap_or(0);
-        let base_sp = if !nested || saved_sp == 0 || to_offset(saved_sp).is_none() {
-            to_guest(STACK_TOP - 16)
+        let base_sp = if !nested || saved_sp == 0 || self.mem.off(saved_sp).is_none() {
+            self.mem.addr(STACK_TOP - 16)
         } else {
             saved_sp
         };
         self.sp = base_sp.wrapping_sub(0x200) & !0xF;
-        self.regs[30] = to_guest(RETURN_SENTINEL_OFFSET);
+        self.regs[30] = self.mem.addr(RETURN_SENTINEL_OFFSET);
         self.pc = addr;
         let result = self.run_loop();
         let out = GuestCallResult {
@@ -2641,7 +2792,7 @@ impl Interpreter {
             xargs[i] = self.regs[i];
         }
         for a in xargs.iter_mut() {
-            if to_offset(*a).is_some() {
+            if self.mem.off(*a).is_some() {
                 *a = crate::objc::translate_for_host(self, *a);
             }
         }
@@ -2694,7 +2845,11 @@ impl Interpreter {
         for w in 0..BLOCK_CACHE_WAYS {
             if let Some(b) = self.ir_cache[base + w].as_ref() {
                 if b.start_off == off && self.block_valid(b) {
-                    b.referenced.set(1);
+                    // Second-chance bit: only write when clear to avoid a
+                    // dirty cacheline on every block hit.
+                    if b.referenced.get() == 0 {
+                        b.referenced.set(1);
+                    }
                     return Rc::as_ptr(b);
                 }
             }
@@ -2713,7 +2868,7 @@ impl Interpreter {
         let mut count = 0usize;
         while count < MAX_BLOCK_INSNS && cur + 4 <= mem.len() {
             let word = u32::from_le_bytes([mem[cur], mem[cur + 1], mem[cur + 2], mem[cur + 3]]);
-            let insn_pc = to_guest(cur);
+            let insn_pc = self.mem.addr(cur);
             if cur + 12 <= mem.len() {
                 let w2 = u32::from_le_bytes([mem[cur + 4], mem[cur + 5], mem[cur + 6], mem[cur + 7]]);
                 let w3 = u32::from_le_bytes([mem[cur + 8], mem[cur + 9], mem[cur + 10], mem[cur + 11]]);
@@ -2745,7 +2900,7 @@ impl Interpreter {
                                 None
                             };
                             if let Some(v) = got {
-                                if let Some(target_off) = to_offset(v).filter(|&o| o < crate::memory::MEM_SIZE) {
+                                if let Some(target_off) = self.mem.off(v).filter(|&o| o < crate::memory::MEM_SIZE) {
                                     if let Some(idx) = self.bridge.sentinel_index(target_off) {
                                         op = DecodedOp::CallSentinel { idx: idx as u32 };
                                     } else {
@@ -2782,7 +2937,7 @@ impl Interpreter {
                                 None
                             };
                             if let Some(v) = got {
-                                if let Some(target_off) = to_offset(v).filter(|&o| o < crate::memory::MEM_SIZE) {
+                                if let Some(target_off) = self.mem.off(v).filter(|&o| o < crate::memory::MEM_SIZE) {
                                     op = DecodedOp::Branch { target: target_off as u32 };
                                 } else if v != 0 {
                                     let gp = self.bridge.gp_native_argc(v);
@@ -2891,8 +3046,8 @@ impl Interpreter {
                     return Err(format!("cannot fetch instruction at pc={:#x}", self.pc));
                 }
                 // Block contained only NOP/hint instructions; skip it.
-                self.pc = to_guest(block.end_off);
-                off = match to_offset(self.pc) {
+                self.pc = self.mem.addr(block.end_off);
+                off = match self.mem.off(self.pc) {
                     Some(o) if o < crate::memory::BRIDGE_OFFSET => o,
                     _ => return Ok(()),
                 };
@@ -2928,7 +3083,7 @@ impl Interpreter {
                 } else {
                     for insn in &block.insns {
                         if *budget == 0 {
-                            self.pc = to_guest(insn.next_off as usize);
+                            self.pc = self.mem.addr(insn.next_off as usize);
                             return Err(format!(
                                 "guest step limit ({}) exceeded at pc={:#x} (possible infinite loop)",
                                 self.max_steps, self.pc
@@ -2948,7 +3103,7 @@ impl Interpreter {
                     }
                 }
                 if !flowed {
-                    self.pc = to_guest(end_off);
+                    self.pc = self.mem.addr(end_off);
                     if end_off >= crate::memory::BRIDGE_OFFSET {
                         return Ok(());
                     }
@@ -2962,7 +3117,7 @@ impl Interpreter {
                     }
                     continue 'outer;
                 }
-                off = match to_offset(self.pc) {
+                off = match self.mem.off(self.pc) {
                     Some(o) if o < crate::memory::BRIDGE_OFFSET => o,
                     _ => return Ok(()),
                 };
@@ -3014,23 +3169,23 @@ impl Interpreter {
         match op {
             DecodedOp::Nop => Ok(false),
             DecodedOp::Adr { rd, off } => {
-                self.set_dst(rd as usize, true, to_guest(off as usize));
+                self.set_dst(rd as usize, true, self.mem.addr(off as usize));
                 Ok(false)
             }
             DecodedOp::Adrp { rd, off } => {
-                self.set_dst(rd as usize, true, to_guest(off as usize));
+                self.set_dst(rd as usize, true, self.mem.addr(off as usize));
                 Ok(false)
             }
             DecodedOp::AdrpAdd { rd, off, imm } => {
-                self.set_dst(rd as usize, true, to_guest(off as usize).wrapping_add(imm as u64));
+                self.set_dst(rd as usize, true, self.mem.addr(off as usize).wrapping_add(imm as u64));
                 Ok(false)
             }
             DecodedOp::AdrpLdr { base_rd, dest_rd, off, offset, size } => {
-                let page = to_guest(off as usize);
+                let page = self.mem.addr(off as usize);
                 self.set_dst(base_rd as usize, true, page);
                 let addr = page.wrapping_add(offset as u64);
                 let v = if size == 3 {
-                    if let Some(o) = to_offset(addr) {
+                    if let Some(o) = self.mem.off(addr) {
                         unsafe {
                             u64::from_le(std::ptr::read_unaligned(
                                 self.mem.raw_ptr().add(o) as *const u64,
@@ -3046,10 +3201,10 @@ impl Interpreter {
                 Ok(false)
             }
             DecodedOp::AdrpAddLdr { rd, dest_rd, size, off, add_imm } => {
-                let base = to_guest(off as usize).wrapping_add(add_imm as u64);
+                let base = self.mem.addr(off as usize).wrapping_add(add_imm as u64);
                 self.set_dst(rd as usize, true, base);
                 let v = if size == 3 {
-                    if let Some(o) = to_offset(base) {
+                    if let Some(o) = self.mem.off(base) {
                         unsafe {
                             u64::from_le(std::ptr::read_unaligned(
                                 self.mem.raw_ptr().add(o) as *const u64,
@@ -3066,7 +3221,7 @@ impl Interpreter {
                 Ok(false)
             }
             DecodedOp::StubBranch { rt, off } => {
-                let target = self.ld(to_guest(off as usize), 8)?;
+                let target = self.ld(self.mem.addr(off as usize), 8)?;
                 if rt != 31 {
                     self.set_reg(rt as usize, true, target);
                 }
@@ -3074,16 +3229,16 @@ impl Interpreter {
                 Ok(true)
             }
             DecodedOp::CallStub { rt, off } => {
-                let target = self.ld(to_guest(off as usize), 8)?;
+                let target = self.ld(self.mem.addr(off as usize), 8)?;
                 if rt != 31 {
                     self.set_reg(rt as usize, true, target);
                 }
-                self.regs[30] = to_guest(next_off as usize);
+                self.regs[30] = self.mem.addr(next_off as usize);
                 self.pc = target;
                 Ok(true)
             }
             DecodedOp::CallGuest { target } => {
-                let lr = to_guest(next_off as usize);
+                let lr = self.mem.addr(next_off as usize);
                 self.regs[30] = lr;
                 let target_off = target as usize;
                 if target_off >= crate::memory::BRIDGE_OFFSET {
@@ -3091,7 +3246,7 @@ impl Interpreter {
                         self.pc = lr;
                         return Ok(false);
                     }
-                    self.pc = to_guest(target_off);
+                    self.pc = self.mem.addr(target_off);
                     self.dispatch_bridge_offset(target_off)?;
                     // A normal host call returns to the instruction after the
                     // call: let the block loop take its cached fallthrough.
@@ -3099,15 +3254,15 @@ impl Interpreter {
                         return Ok(false);
                     }
                 } else {
-                    self.pc = to_guest(target_off);
+                    self.pc = self.mem.addr(target_off);
                 }
                 Ok(true)
             }
             DecodedOp::CallSentinel { idx } => {
-                let lr = to_guest(next_off as usize);
+                let lr = self.mem.addr(next_off as usize);
                 self.regs[30] = lr;
                 let sentinel_addr =
-                    to_guest(crate::bridge::FIRST_SENTINEL + (idx as usize) * 16);
+                    self.mem.addr(crate::bridge::FIRST_SENTINEL + (idx as usize) * 16);
                 self.pc = sentinel_addr;
                 self.dispatch_sentinel_index(idx as usize, sentinel_addr)?;
                 if self.pc == lr {
@@ -3121,7 +3276,7 @@ impl Interpreter {
                     .get(idx as usize)
                     .copied()
                     .ok_or_else(|| format!("stale host call target index {idx}"))?;
-                let lr = to_guest(next_off as usize);
+                let lr = self.mem.addr(next_off as usize);
                 self.regs[30] = lr;
                 self.pc = lr;
                 if full != 0 {
@@ -3160,7 +3315,7 @@ impl Interpreter {
                     self.set_dst(rd as usize, sf, result);
                 }
                 if self.cond_true(cond) {
-                    self.pc = to_guest(target as usize);
+                    self.pc = self.mem.addr(target as usize);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -3175,7 +3330,7 @@ impl Interpreter {
                     .get_sp_or_reg(rn as usize, true)
                     .wrapping_add((ldr_imm12 as u64) << size);
                 let elem = 1usize << size;
-                let v = if let Some(o) = to_offset(addr) {
+                let v = if let Some(o) = self.mem.off(addr) {
                     unsafe {
                         let p = self.mem.raw_ptr().add(o);
                         match elem {
@@ -3197,7 +3352,7 @@ impl Interpreter {
                 let imm = (cmp_imm12 as u64) << (sh * 12);
                 let _ = self.sub_with_carry(a, imm, true, sf, true);
                 if self.cond_true(cond as u32) {
-                    self.pc = to_guest(target as usize);
+                    self.pc = self.mem.addr(target as usize);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -3209,7 +3364,7 @@ impl Interpreter {
                 let b = self.get_reg(rm as usize, sf);
                 let _ = self.sub_with_carry(a, b, true, sf, true);
                 if self.cond_true(cond as u32) {
-                    self.pc = to_guest(target as usize);
+                    self.pc = self.mem.addr(target as usize);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -3431,7 +3586,7 @@ impl Interpreter {
                     if !load {
                         return Err("unsupported STGP/LDP opc=01 store".to_string());
                     }
-                    let (v1, v2) = if let Some(o) = to_offset(addr) {
+                    let (v1, v2) = if let Some(o) = self.mem.off(addr) {
                         if o + 8 <= self.mem.len() {
                             unsafe {
                                 let p = self.mem.raw_ptr().add(o);
@@ -3467,7 +3622,7 @@ impl Interpreter {
                     }
                     return Ok(false);
                 }
-                if let Some(off) = to_offset(addr) {
+                if let Some(off) = self.mem.off(addr) {
                     // Single bounds check for both halves (guard band covers
                     // the second access); very hot in prologues/epilogues.
                     unsafe {
@@ -3523,12 +3678,12 @@ impl Interpreter {
                 Ok(false)
             }
             DecodedOp::Branch { target } => {
-                self.pc = to_guest(target as usize);
+                self.pc = self.mem.addr(target as usize);
                 Ok(true)
             }
             DecodedOp::BranchLink { target } => {
-                self.regs[30] = to_guest(next_off as usize);
-                self.pc = to_guest(target as usize);
+                self.regs[30] = self.mem.addr(next_off as usize);
+                self.pc = self.mem.addr(target as usize);
                 Ok(true)
             }
             DecodedOp::Ret => {
@@ -3537,7 +3692,7 @@ impl Interpreter {
             }
             DecodedOp::BranchCond { cond, target } => {
                 if self.cond_true(cond as u32) {
-                    self.pc = to_guest(target as usize);
+                    self.pc = self.mem.addr(target as usize);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -3549,7 +3704,7 @@ impl Interpreter {
                 let v = self.get_reg(rt as usize, sf);
                 let is_zero = if sf { v == 0 } else { v & 0xFFFF_FFFF == 0 };
                 if is_zero != op {
-                    self.pc = to_guest(target as usize);
+                    self.pc = self.mem.addr(target as usize);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -3559,7 +3714,7 @@ impl Interpreter {
                 let op = flags & 1 != 0;
                 let is_set = (self.get_reg(rt as usize, true) >> (bit as u32)) & 1 != 0;
                 if is_set == op {
-                    self.pc = to_guest(target as usize);
+                    self.pc = self.mem.addr(target as usize);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -3568,7 +3723,7 @@ impl Interpreter {
             DecodedOp::Br { rn, link } => {
                 let target = self.get_reg(rn as usize, true);
                 if link {
-                    self.regs[30] = to_guest(next_off as usize);
+                    self.regs[30] = self.mem.addr(next_off as usize);
                 }
                 self.pc = target;
                 Ok(true)
@@ -3725,86 +3880,6 @@ impl Interpreter {
                 self.set_dst(rd as usize, sf, result);
                 Ok(false)
             }
-            op @ (DecodedOp::LoadLiteral { .. }
-            | DecodedOp::AdcSbc { .. }
-            | DecodedOp::CondCompare { .. }
-            | DecodedOp::Data1Src { .. }) => self.exec_decoded_cold(op, next_off),
-            op @ (DecodedOp::FpLdrStr { .. }
-            | DecodedOp::FpPair { .. }
-            | DecodedOp::VecMovi { .. }
-            | DecodedOp::FpFmovImm { .. }
-            | DecodedOp::FpData1 { .. }
-            | DecodedOp::FpData2 { .. }
-            | DecodedOp::FpFma { .. }
-            | DecodedOp::FpCsel { .. }
-            | DecodedOp::FpCmp { .. }
-            | DecodedOp::FpGp { .. }
-            | DecodedOp::VecLogical { .. }
-            | DecodedOp::VecShiftLong { .. }
-            | DecodedOp::VecScalarCvt { .. }
-            | DecodedOp::Fp(_)
-            | DecodedOp::Raw(_)) => self.exec_decoded_fp(op, next_off),
-        }
-    }
-
-    #[inline(never)]
-    fn exec_decoded_cold(&mut self, op: DecodedOp, _next_off: u32) -> Result<bool, String> {
-        match op {
-            DecodedOp::Bitfield { rd, rn, opc, flags, immr, imms } => {
-                let sf = flags & 1 != 0;
-                let rd = rd as usize;
-                let bits = if sf { 64 } else { 32 };
-                let immr = immr as u32;
-                let imms = imms as u32;
-                let src = self.get_reg(rn as usize, sf);
-                let width_bits = |w: u32| -> u64 {
-                    if w >= 64 { u64::MAX } else { (1u64 << w) - 1 }
-                };
-                let mask: u64 = if imms >= immr {
-                    width_bits(imms - immr + 1)
-                } else {
-                    width_bits(imms + 1) << (bits - immr)
-                };
-                let rot = if sf {
-                    src.rotate_right(immr)
-                } else {
-                    (src as u32).rotate_right(immr) as u64
-                };
-                let result = match opc {
-                    0b00 => {
-                        if imms >= immr {
-                            let width = imms - immr + 1;
-                            sign_extend_bits((src >> immr) & width_bits(width), width)
-                        } else {
-                            let width = imms + 1;
-                            let field = sign_extend_bits(src & width_bits(width), width);
-                            (field << (bits - immr)) as u64
-                        }
-                    }
-                    0b01 => {
-                        let dst = self.get_reg(rd, sf);
-                        (dst & !mask) | (rot & mask)
-                    }
-                    _ => rot & mask,
-                };
-                self.set_dst(rd, sf, result);
-                Ok(false)
-            }
-            DecodedOp::Extr { rd, rn, rm, flags, imms } => {
-                let sf = flags & 1 != 0;
-                let rd = rd as usize;
-                let imms = imms as u32;
-                let a = self.get_reg(rn as usize, sf);
-                let b = self.get_reg(rm as usize, sf);
-                let result = if sf {
-                    (a >> imms) | (b << (64 - imms))
-                } else {
-                    let amt = imms % 32;
-                    (((a as u32) >> amt) | ((b as u32) << (32 - amt))) as u64
-                };
-                self.set_dst(rd, sf, result);
-                Ok(false)
-            }
             DecodedOp::LoadLiteral { rt, opc, off } => {
                 let rt = rt as usize;
                 let o = off as usize;
@@ -3821,7 +3896,94 @@ impl Interpreter {
                         }
                     }
                 } else {
-                    let addr = to_guest(o);
+                    let addr = self.mem.addr(o);
+                    match opc {
+                        0b00 => self.ld(addr, 4)?,
+                        0b01 => self.ld(addr, 8)?,
+                        0b10 => sign_extend(self.ld(addr, 4)?, 4),
+                        _ => 0,
+                    }
+                };
+                if opc != 0b11 {
+                    self.set_dst(rt, true, v);
+                }
+                Ok(false)
+            }
+            DecodedOp::VecIntArith { rd, rn, rm, sub, size, q } => {
+                let a = self.v[rn as usize];
+                let b = self.v[rm as usize];
+                let lane_bits: u32 = 8u32 << size; // 8 / 16 / 32 / 64
+                let lanes: usize = match (size, q) {
+                    (0, false) => 8,
+                    (0, true) => 16,
+                    (1, false) => 4,
+                    (1, true) => 8,
+                    (2, false) => 2,
+                    (2, true) => 4,
+                    _ => 2, // (3, true) = 2D
+                };
+                let mask: u128 = (1u128 << lane_bits) - 1;
+                let mut result: u128 = 0;
+                for l in 0..lanes {
+                    let sh = l * lane_bits as usize;
+                    let av = (a >> sh) & mask;
+                    let bv = (b >> sh) & mask;
+                    let r = if sub {
+                        av.wrapping_sub(bv) & mask
+                    } else {
+                        av.wrapping_add(bv) & mask
+                    };
+                    result |= r << sh;
+                }
+                self.v[rd as usize] = result;
+                Ok(false)
+            }
+            op @ (DecodedOp::AdcSbc { .. }
+            | DecodedOp::CondCompare { .. }
+            | DecodedOp::Data1Src { .. }) => self.exec_decoded_cold(op, next_off),
+            op @ (DecodedOp::FpLdrStr { .. }
+            | DecodedOp::FpPair { .. }
+            | DecodedOp::VecMovi { .. }
+            | DecodedOp::FpFmovImm { .. }
+            | DecodedOp::FpData1 { .. }
+            | DecodedOp::FpData2 { .. }
+            | DecodedOp::FpFma { .. }
+            | DecodedOp::FpCsel { .. }
+            | DecodedOp::FpCmp { .. }
+            | DecodedOp::FpGp { .. }
+            | DecodedOp::VecMul { .. }
+            | DecodedOp::VecExt { .. }
+            | DecodedOp::VecDupGen { .. }
+            | DecodedOp::VecPerm { .. }
+            | DecodedOp::VecCmp { .. }
+            | DecodedOp::VecLogical { .. }
+            | DecodedOp::VecShiftLong { .. }
+            | DecodedOp::VecScalarCvt { .. }
+            | DecodedOp::Fp(_)
+            | DecodedOp::Raw(_)) => self.exec_decoded_fp(op, next_off),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_decoded_cold(&mut self, op: DecodedOp, _next_off: u32) -> Result<bool, String> {
+        match op {
+            DecodedOp::LoadLiteral { rt, opc, off } => {
+                let rt = rt as usize;
+                let o = off as usize;
+                let v = if opc != 0b11 && o + 8 <= self.mem.len() {
+                    unsafe {
+                        let p = self.mem.raw_ptr().add(o);
+                        match opc {
+                            0b00 => u32::from_le(std::ptr::read_unaligned(p as *const u32)) as u64,
+                            0b01 => u64::from_le(std::ptr::read_unaligned(p as *const u64)),
+                            _ => sign_extend(
+                                u32::from_le(std::ptr::read_unaligned(p as *const u32)) as u64,
+                                4,
+                            ),
+                        }
+                    }
+                } else {
+                    let addr = self.mem.addr(o);
                     match opc {
                         0b00 => self.ld(addr, 4)?,
                         0b01 => self.ld(addr, 8)?,
@@ -3864,62 +4026,6 @@ impl Interpreter {
                 } else {
                     self.nzcv_unpack((nzcv_imm as u32) << 28);
                 }
-                Ok(false)
-            }
-            DecodedOp::CondSelect { rd, rn, rm, op, op2, cond, flags } => {
-                let sf = flags & 1 != 0;
-                let a = self.get_reg(rn as usize, sf);
-                let b = self.get_reg(rm as usize, sf);
-                let result = if self.cond_true(cond as u32) {
-                    a
-                } else {
-                    match (op, op2) {
-                        (0, 0) => b,
-                        (0, 1) => b.wrapping_add(1),
-                        (1, 0) => !b,
-                        (1, 1) => (!b).wrapping_add(1),
-                        _ => return Err("bad conditional select".to_string()),
-                    }
-                };
-                self.set_dst(rd as usize, sf, result);
-                Ok(false)
-            }
-            DecodedOp::Data2Src { rd, rn, rm, opcode, flags } => {
-                let sf = flags & 1 != 0;
-                let a = self.get_reg(rn as usize, sf);
-                let b = self.get_reg(rm as usize, sf);
-                let result: u64 = match opcode {
-                    0b000010 => {
-                        if b == 0 { 0 } else if sf { a / b } else { ((a as u32) / (b as u32)) as u64 }
-                    }
-                    0b000011 => {
-                        if sf {
-                            if b == 0 {
-                                0
-                            } else if a == i64::MIN as u64 && b == u64::MAX {
-                                a
-                            } else {
-                                ((a as i64) / (b as i64)) as u64
-                            }
-                        } else {
-                            let aa = a as u32 as i32;
-                            let bb = b as u32 as i32;
-                            if bb == 0 {
-                                0
-                            } else if aa == i32::MIN && bb == -1 {
-                                aa as u32 as u64
-                            } else {
-                                (aa / bb) as u32 as u64
-                            }
-                        }
-                    }
-                    0b001000 => shift_value(a, 0, (b & 0x3F) as u32, sf),
-                    0b001001 => shift_value(a, 1, (b & 0x3F) as u32, sf),
-                    0b001010 => shift_value(a, 2, (b & 0x3F) as u32, sf),
-                    0b001011 => shift_value(a, 3, (b & 0x3F) as u32, sf),
-                    _ => return Err(format!("unsupported 2-source opcode {opcode:#b}")),
-                };
-                self.set_dst(rd as usize, sf, result);
                 Ok(false)
             }
             DecodedOp::Data1Src { rd, rn, opcode, flags } => {
@@ -3974,47 +4080,6 @@ impl Interpreter {
                 self.set_dst(rd as usize, sf, result);
                 Ok(false)
             }
-            DecodedOp::Data3Src { rd, rn, rm, ra, op31, flags } => {
-                let sf = flags & 1 != 0;
-                let o0 = flags & 2 != 0;
-                let a = self.get_reg(rn as usize, true);
-                let b = self.get_reg(rm as usize, true);
-                let acc = self.get_reg(ra as usize, true);
-                let result: u64 = match op31 {
-                    0b000 => {
-                        if o0 {
-                            if sf {
-                                acc.wrapping_sub(a.wrapping_mul(b))
-                            } else {
-                                (acc as u32).wrapping_sub((a as u32).wrapping_mul(b as u32)) as u64
-                            }
-                        } else if sf {
-                            acc.wrapping_add(a.wrapping_mul(b))
-                        } else {
-                            (acc as u32).wrapping_add((a as u32).wrapping_mul(b as u32)) as u64
-                        }
-                    }
-                    0b001 => {
-                        let prod = ((a as u32 as i32 as i64).wrapping_mul(b as u32 as i32 as i64)) as u64;
-                        if o0 { acc.wrapping_sub(prod) } else { acc.wrapping_add(prod) }
-                    }
-                    0b010 => {
-                        let prod = (a as i64 as i128).wrapping_mul(b as i64 as i128);
-                        (prod >> 64) as u64
-                    }
-                    0b101 => {
-                        let prod = (a as u32 as u64).wrapping_mul(b as u32 as u64);
-                        if o0 { acc.wrapping_sub(prod) } else { acc.wrapping_add(prod) }
-                    }
-                    0b110 => {
-                        let prod = (a as u128).wrapping_mul(b as u128);
-                        (prod >> 64) as u64
-                    }
-                    _ => return Err(format!("unsupported 3-source op31 {op31:#b}")),
-                };
-                self.set_dst(rd as usize, sf || op31 != 0b000, result);
-                Ok(false)
-            }
             _ => unreachable!("hot op passed to exec_decoded_cold"),
         }
     }
@@ -4065,7 +4130,7 @@ impl Interpreter {
                 };
                 let rt = rt as usize;
                 let rt2 = rt2 as usize;
-                let direct_off = to_offset(addr).filter(|&o| o + elem * 2 <= self.mem.len());
+                let direct_off = self.mem.off(addr).filter(|&o| o + elem * 2 <= self.mem.len());
                 if let Some(o) = direct_off {
                     unsafe {
                         let p = self.mem.raw_ptr().add(o);
@@ -4364,6 +4429,133 @@ impl Interpreter {
                 }
                 Ok(false)
             }
+            DecodedOp::VecMul { rd, rn, rm, size, q } => {
+                let a = self.v[rn as usize];
+                let b = self.v[rm as usize];
+                let bits = 8u32 << size;
+                let lanes: usize = match (size, q) {
+                    (0, false) => 8,
+                    (0, true) => 16,
+                    (1, false) => 4,
+                    (1, true) => 8,
+                    (2, false) => 2,
+                    _ => 4,
+                };
+                let mask: u128 = (1u128 << bits) - 1;
+                let mut res: u128 = 0;
+                for l in 0..lanes {
+                    let sh = l * bits as usize;
+                    let av = (a >> sh) & mask;
+                    let bv = (b >> sh) & mask;
+                    res |= (av.wrapping_mul(bv) & mask) << sh;
+                }
+                self.v[rd as usize] = res;
+                Ok(false)
+            }
+            DecodedOp::VecExt { rd, rn, rm, imm, q } => {
+                let n = if q { 16 } else { 8 };
+                let a = self.v[rn as usize].to_le_bytes();
+                let b = self.v[rm as usize].to_le_bytes();
+                let mut buf = [0u8; 32];
+                buf[..n].copy_from_slice(&a[..n]);
+                buf[n..2 * n].copy_from_slice(&b[..n]);
+                let start = imm as usize;
+                let mut out = [0u8; 16];
+                out[..n].copy_from_slice(&buf[start..start + n]);
+                self.v[rd as usize] = u128::from_le_bytes(out);
+                Ok(false)
+            }
+            DecodedOp::VecDupGen { rd, rn, lane_bytes, q } => {
+                let raw = self.regs[rn as usize];
+                let src = if lane_bytes == 8 { raw } else { raw & 0xFFFF_FFFF };
+                let bits = (lane_bytes * 8) as u32;
+                let mask: u128 = (1u128 << bits) - 1;
+                let v = (src as u128) & mask;
+                let total: usize = if q { 16 } else { 8 };
+                let mut res: u128 = 0;
+                let mut off = 0usize;
+                while off < total {
+                    res |= v << (off * 8);
+                    off += lane_bytes as usize;
+                }
+                self.v[rd as usize] = res;
+                Ok(false)
+            }
+            DecodedOp::VecPerm { rd, rn, rm, kind, size, q } => {
+                let a = self.v[rn as usize];
+                let b = self.v[rm as usize];
+                let bits = 8u32 << size;
+                let lanes: usize = match (size, q) {
+                    (0, false) => 8,
+                    (0, true) => 16,
+                    (1, false) => 4,
+                    (1, true) => 8,
+                    (2, false) => 2,
+                    _ => 4,
+                };
+                let half = lanes / 2;
+                let mask: u128 = (1u128 << bits) - 1;
+                let get = |v: u128, idx: usize| -> u128 { (v >> (idx * bits as usize)) & mask };
+                let mut res: u128 = 0;
+                match kind {
+                    // ZIP1/ZIP2: interleave halves; ZIP2 starts half-way into
+                    // each source.
+                    0 | 1 => {
+                        let base = if kind == 1 { half } else { 0 };
+                        for j in 0..half {
+                            res |= get(a, base + j) << ((2 * j) * bits as usize);
+                            res |= get(b, base + j) << ((2 * j + 1) * bits as usize);
+                        }
+                    }
+                    // UZP1/UZP2: de-interleave even/odd elements of each
+                    // source into the lower/upper contiguous halves.
+                    _ => {
+                        let odd = if kind == 3 { 1 } else { 0 };
+                        for j in 0..half {
+                            res |= get(a, 2 * j + odd) << (j * bits as usize);
+                            res |= get(b, 2 * j + odd) << ((half + j) * bits as usize);
+                        }
+                    }
+                }
+                self.v[rd as usize] = res;
+                Ok(false)
+            }
+            DecodedOp::VecCmp { rd, rn, rm, kind, size, q } => {
+                let a = self.v[rn as usize];
+                let b = self.v[rm as usize];
+                let bits = 8u32 << size;
+                let lanes: usize = match (size, q) {
+                    (0, false) => 8,
+                    (0, true) => 16,
+                    (1, false) => 4,
+                    (1, true) => 8,
+                    (2, false) => 2,
+                    _ => 4,
+                };
+                let mask: u128 = (1u128 << bits) - 1;
+                let mut res: u128 = 0;
+                for l in 0..lanes {
+                    let sh = l * bits as usize;
+                    let av = ((a >> sh) & mask) as u64;
+                    let bv = ((b >> sh) & mask) as u64;
+                    let (sa, sb) = match size {
+                        0 => ((av as i8) as i64, (bv as i8) as i64),
+                        1 => ((av as i16) as i64, (bv as i16) as i64),
+                        2 => ((av as i32) as i64, (bv as i32) as i64),
+                        _ => (av as i64, bv as i64),
+                    };
+                    let yes = match kind {
+                        0 => sa > sb,
+                        1 => sa >= sb,
+                        _ => sa == sb,
+                    };
+                    if yes {
+                        res |= mask << sh;
+                    }
+                }
+                self.v[rd as usize] = res;
+                Ok(false)
+            }
             DecodedOp::VecLogical { rd, rn, rm, op, flags } => {
                 vec_logical_exec(&mut self.v, rd as usize, rn as usize, rm as usize, op, flags)?;
                 Ok(false)
@@ -4379,7 +4571,7 @@ impl Interpreter {
                 Ok(false)
             }
             DecodedOp::Fp(word) => {
-                self.pc = to_guest(next_off as usize);
+                self.pc = self.mem.addr(next_off as usize);
                 if !self.exec_fp_simd(word)? {
                     return Err(format!(
                         "unsupported instruction {word:#010x} at pc={:#x}",
@@ -4389,7 +4581,7 @@ impl Interpreter {
                 Ok(false)
             }
             DecodedOp::Raw(word) => {
-                self.pc = to_guest(next_off as usize);
+                self.pc = self.mem.addr(next_off as usize);
                 self.exec(word).map(|_| false)
             }
             _ => unreachable!("non-FP op passed to exec_decoded_fp"),
@@ -4403,7 +4595,7 @@ impl Interpreter {
             let mut vars = [0u64; 3];
             for i in 0..n {
                 let mut v = self.regs[i];
-                if to_offset(v).is_some() {
+                if self.mem.off(v).is_some() {
                     v = crate::objc::translate_for_host(self, v);
                 }
                 vars[i] = v;
@@ -4429,7 +4621,7 @@ impl Interpreter {
         }
         let mut needs_translate = false;
         for i in 0..n {
-            if to_offset(self.regs[i]).is_some() {
+            if self.mem.off(self.regs[i]).is_some() {
                 needs_translate = true;
                 break;
             }
@@ -4456,7 +4648,7 @@ impl Interpreter {
         let mut xargs = [0u64; 9];
         for i in 0..n {
             let mut v = self.regs[i];
-            if to_offset(v).is_some() {
+            if self.mem.off(v).is_some() {
                 v = crate::objc::translate_for_host(self, v);
             }
             xargs[i] = v;
@@ -4485,7 +4677,7 @@ impl Interpreter {
                 // guest TLS variable address (descriptor + 16 is the offset
                 // into the image's TLS block).
                 let desc = self.regs[0];
-                let desc_off = to_offset(desc).ok_or_else(|| {
+                let desc_off = self.mem.off(desc).ok_or_else(|| {
                     format!("tlv_bootstrap: descriptor {desc:#x} is not guest memory")
                 })?;
                 if desc_off.checked_add(24).map_or(true, |e| e > self.mem.len()) {
@@ -4507,11 +4699,11 @@ impl Interpreter {
                         (r.size.max(16), r.template_addr, r.template_len)
                     };
                     let b = self.guest_alloc(size, 16)?;
-                    let boff = to_offset(b).ok_or_else(|| "tlv_bootstrap: bad alloc".to_string())?;
+                    let boff = self.mem.off(b).ok_or_else(|| "tlv_bootstrap: bad alloc".to_string())?;
                     self.mem.bytes_mut()[boff..boff + size].fill(0);
                     let n = template_len.min(size);
                     if n > 0 {
-                        if let Some(toff) = to_offset(template_addr) {
+                        if let Some(toff) = self.mem.off(template_addr) {
                             if toff + n <= self.mem.len() {
                                 let bytes = self.mem.read(toff, n)?.to_vec();
                                 self.mem.bytes_mut()[boff..boff + n].copy_from_slice(&bytes);
@@ -4540,7 +4732,7 @@ impl Interpreter {
             "realloc" => {
                 let old = self.regs[0];
                 let new_size = self.regs[1] as usize;
-                if old != 0 && to_offset(old).is_none() {
+                if old != 0 && self.mem.off(old).is_none() {
                     let np = unsafe {
                         host_libc_realloc(old as *mut core::ffi::c_void, new_size.max(1))
                     };
@@ -4552,7 +4744,7 @@ impl Interpreter {
             "free" => {
                 let ptr = self.regs[0];
                 if ptr != 0 {
-                    if to_offset(ptr).is_some() {
+                    if self.mem.off(ptr).is_some() {
                         self.guest_free(ptr);
                     } else {
                         unsafe { host_libc_free(ptr as *mut core::ffi::c_void) };
@@ -4572,7 +4764,7 @@ impl Interpreter {
                 let val = self.regs[1] as u8;
                 let n = self.regs[2] as usize;
                 if n > 0 {
-                    if let Some(off) = to_offset(dst) {
+                    if let Some(off) = self.mem.off(dst) {
                         self.mem.check_range(off, n)?;
                         self.mem.bytes_mut()[off..off + n].fill(val);
                         self.mem.note_write_range(off, n);
@@ -4591,7 +4783,7 @@ impl Interpreter {
                 let n = self.regs[2] as usize;
                 let mut r = 0i64;
                 if n > 0 {
-                    match (to_offset(a_addr), to_offset(b_addr)) {
+                    match (self.mem.off(a_addr), self.mem.off(b_addr)) {
                         (Some(ao), Some(bo)) => {
                             self.mem.check_range(ao, n)?;
                             self.mem.check_range(bo, n)?;
@@ -4637,7 +4829,7 @@ impl Interpreter {
                 let base = self.regs[0];
                 let n = self.regs[2] as usize;
                 let needle = self.regs[1] as u8;
-                let pos = if let Some(off) = to_offset(base) {
+                let pos = if let Some(off) = self.mem.off(base) {
                     self.mem.check_range(off, n)?;
                     self.mem.bytes()[off..off + n].iter().position(|&b| b == needle)
                 } else {
@@ -4660,7 +4852,7 @@ impl Interpreter {
                 let a_addr = self.regs[0];
                 let b_addr = self.regs[1];
                 let limit = if key == "strncmp" { self.regs[2] as usize } else { usize::MAX };
-                let cmp = match (to_offset(a_addr), to_offset(b_addr)) {
+                let cmp = match (self.mem.off(a_addr), self.mem.off(b_addr)) {
                     (Some(ao), Some(bo)) => {
                         let bytes = self.mem.bytes();
                         let a = &bytes[ao..];
@@ -4745,11 +4937,11 @@ impl Interpreter {
                 let size = self.regs[2] as usize;
                 let cmp = self.regs[3];
                 if nmemb > 1 && size > 0 {
-                    if to_offset(cmp).is_none() {
+                    if self.mem.off(cmp).is_none() {
                         return Err("qsort comparator must be a guest function".to_string());
                     }
                     let total = nmemb.checked_mul(size).ok_or("qsort size overflow")?;
-                    let guest_off = to_offset(base);
+                    let guest_off = self.mem.off(base);
                     let mut data = vec![0u8; total];
                     if let Some(off) = guest_off {
                         self.mem.check_range(off, total)?;
@@ -4820,7 +5012,7 @@ impl Interpreter {
                 let cmp = self.regs[4];
                 let mut result = 0u64;
                 if nmemb > 0 && size > 0 {
-                    if to_offset(cmp).is_none() {
+                    if self.mem.off(cmp).is_none() {
                         return Err("bsearch comparator must be a guest function".to_string());
                     }
                     let mut lo = 0usize;
@@ -4939,7 +5131,7 @@ impl Interpreter {
     }
 
     pub fn step(&mut self) -> StepResult {
-        let pc_off = to_offset(self.pc).ok_or_else(|| {
+        let pc_off = self.mem.off(self.pc).ok_or_else(|| {
             format!(
                 "fetch from non-guest address {:#x} (jumped to a host pointer \
                  not registered as a bridge/native symbol)",
@@ -5696,31 +5888,28 @@ impl Interpreter {
         if i & 0xBFE0_FC00 == 0x0E00_0C00 {
             let q = (i >> 30) & 1;
             let imm5 = (i >> 16) & 0x1F;
-            let rn = ((i >> 5) & 0x1F) as usize;
-            let rd = (i & 0x1F) as usize;
-            let es = if imm5 & 8 != 0 {
-                8
-            } else if imm5 & 4 != 0 {
-                4
-            } else if imm5 & 2 != 0 {
-                2
-            } else if q != 0 {
-                2
-            } else {
-                1
-            };
-            let src = self.get_reg(rn, es == 8);
-            let bits = es * 8;
-            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-            let elem = src & mask;
-            let total = if q != 0 { 16 } else { 8 };
-            let mut out = [0u8; 16];
-            let lanes = total / es;
-            for lane in 0..lanes {
-                vec_put_lane(&mut out, lane, es, elem);
+            // Mirror decode_fast_op: only the canonical lane widths are
+            // supported; reserved forms fall through to the unsupported
+            // error below.
+            if matches!(imm5, 1 | 2 | 4 | 8) && !(imm5 == 8 && q == 0) {
+                let rn = ((i >> 5) & 0x1F) as usize;
+                let rd = (i & 0x1F) as usize;
+                // es = 1 << trailing_zeros(imm5); imm5==8 selects the 64-bit
+                // (Xn) source form.
+                let es = 1usize << imm5.trailing_zeros();
+                let src = self.get_reg(rn, es == 8);
+                let bits = es * 8;
+                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let elem = src & mask;
+                let total = if q != 0 { 16 } else { 8 };
+                let mut out = [0u8; 16];
+                let lanes = total / es;
+                for lane in 0..lanes {
+                    vec_put_lane(&mut out, lane, es, elem);
+                }
+                self.v[rd] = u128::from_le_bytes(out);
+                return Ok(true);
             }
-            self.v[rd] = u128::from_le_bytes(out);
-            return Ok(true);
         }
         // DUP (element): replicate one lane across the vector.
         if i & 0xBFE0_FC00 == 0x0E00_0400 {
@@ -5800,19 +5989,24 @@ impl Interpreter {
         if i & 0xBFE0_8400 == 0x2E00_0000 {
             let q = (i >> 30) & 1;
             let imm4 = ((i >> 11) & 0xF) as usize;
-            let rm = ((i >> 16) & 0x1F) as usize;
-            let rn = ((i >> 5) & 0x1F) as usize;
-            let rd = (i & 0x1F) as usize;
             let bytes = if q != 0 { 16 } else { 8 };
-            let a = self.v[rn].to_le_bytes();
-            let b = self.v[rm].to_le_bytes();
-            let mut out = [0u8; 16];
-            for j in 0..bytes {
-                let idx = j + imm4;
-                out[j] = if idx < 16 { a[idx] } else { b[idx - 16] };
+            if imm4 < bytes {
+                // Reserved encodings (imm4 >= bytes for .8b) fall through to
+                // the unsupported-instruction error, matching decode_fast_op.
+                let rm = ((i >> 16) & 0x1F) as usize;
+                let rn = ((i >> 5) & 0x1F) as usize;
+                let rd = (i & 0x1F) as usize;
+                // concat = Vn (low) : Vm (high).
+                let a = self.v[rn].to_le_bytes();
+                let b = self.v[rm].to_le_bytes();
+                let mut out = [0u8; 16];
+                for j in 0..bytes {
+                    let idx = j + imm4;
+                    out[j] = if idx < bytes { a[idx] } else { b[idx - bytes] };
+                }
+                self.v[rd] = u128::from_le_bytes(out);
+                return Ok(true);
             }
-            self.v[rd] = u128::from_le_bytes(out);
-            return Ok(true);
         }
         // UZP1/UZP2/ZIP1/ZIP2/TRN1/TRN2.
         if i & 0xBF20_0400 == 0x0E00_0000 {
@@ -6419,7 +6613,7 @@ impl Interpreter {
         if size_sel > 3 || opc > 3 || (size_sel == 3 && opc >= 2) {
             return false;
         }
-        let Some(off) = to_offset(addr) else { return false };
+        let Some(off) = self.mem.off(addr) else { return false };
         unsafe {
             let p = self.mem.raw_mut_ptr().add(off);
             match opc {
@@ -6468,7 +6662,7 @@ impl Interpreter {
     fn exec_ldst(&mut self, rt: usize, addr: u64, size_sel: u32, opc: u32, sf: bool) -> StepResult {
         // Dominant case in compiled ARM64: plain 64-bit LDR/STR.
         if size_sel == 3 && (opc == 0 || opc == 1) {
-            if let Some(off) = to_offset(addr) {
+            if let Some(off) = self.mem.off(addr) {
                 unsafe {
                     let p = self.mem.raw_mut_ptr().add(off);
                     if opc == 1 {
@@ -6483,7 +6677,7 @@ impl Interpreter {
             }
         }
         let size = 1usize << size_sel;
-        let Some(off) = to_offset(addr) else {
+        let Some(off) = self.mem.off(addr) else {
             return self.exec_ldst_host(rt, addr, size_sel, opc, sf);
         };
         // Fast path: guest memory, single range check + unaligned access.

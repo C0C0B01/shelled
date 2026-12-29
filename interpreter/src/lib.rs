@@ -15,6 +15,7 @@ use interpreter::Interpreter;
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
 
+// Fallback lock used only by shelled_init/shelled_destroy and null handles.
 static INTERP_LOCK: Mutex<()> = Mutex::new(());
 thread_local! {
     static INTERP_DEPTH: Cell<u32> = Cell::new(0);
@@ -25,19 +26,55 @@ struct InterpGuard {
 }
 
 impl InterpGuard {
+    /// Acquire the interpreter's per-instance lock. Independent
+    /// interpreter instances no longer serialize against each other;
+    /// reentrancy (nested host callbacks on the same thread) is detected
+    /// with the per-thread depth counter and skips locking.
+    ///
+    /// Tradeoff: the C bridge layer's per-interp static caches are keyed by
+    /// interpreter pointer, so two interpreters running concurrently on
+    /// different threads can tear them. Real apps create one interpreter;
+    /// the previous global lock serialized even that rare case.
     #[inline(always)]
-    fn enter() -> Self {
+    fn enter(handle: *mut c_void) -> Self {
         let already = INTERP_DEPTH.with(|d| {
             let v = d.get();
             d.set(v + 1);
             v > 0
         });
         if already {
-            InterpGuard { _guard: None }
-        } else {
-            let guard = INTERP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            InterpGuard { _guard: Some(guard) }
+            return InterpGuard { _guard: None };
         }
+        if handle.is_null() {
+            let guard = INTERP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            return InterpGuard { _guard: Some(guard) };
+        }
+        // SAFETY: the FFI handle contract guarantees the Interpreter is
+        // alive for the duration of the call; the 'static lifetime is a
+        // lifetime transmute over a borrow that is valid for this frame.
+        let m: &'static Mutex<()> = unsafe {
+            std::mem::transmute::<&Mutex<()>, &'static Mutex<()>>(
+                &(*handle.cast::<Interpreter>()).lock,
+            )
+        };
+        let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        InterpGuard { _guard: Some(guard) }
+    }
+
+    /// Global lock for interpreter creation/destruction, which outlives a
+    /// single instance's lock and must not race instance state creation.
+    #[inline(always)]
+    fn enter_global() -> Self {
+        let already = INTERP_DEPTH.with(|d| {
+            let v = d.get();
+            d.set(v + 1);
+            v > 0
+        });
+        if already {
+            return InterpGuard { _guard: None };
+        }
+        let guard = INTERP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        InterpGuard { _guard: Some(guard) }
     }
 }
 
@@ -63,13 +100,13 @@ fn cstr_to_string(ptr: *const c_char) -> Option<String> {
 
 #[no_mangle]
 pub extern "C" fn shelled_init() -> *mut c_void {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter_global();
     Box::into_raw(Box::new(Interpreter::new())) as *mut c_void
 }
 
 #[no_mangle]
 pub extern "C" fn shelled_destroy(handle: *mut c_void) {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter_global();
     if !handle.is_null() {
         unsafe {
             drop(Box::from_raw(handle as *mut Interpreter));
@@ -79,9 +116,20 @@ pub extern "C" fn shelled_destroy(handle: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn shelled_set_log_fn(handle: *mut c_void, cb: HostLogFn, ctx: *mut c_void) {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     if let Some(it) = interp_mut(handle) {
         it.set_log_fn(Some((cb, ctx)));
+    }
+}
+
+/// Register a host callback invoked on every interpreter error. The runtime
+/// uses this to surface guest failures (unsupported instructions, step
+/// limits, host call faults) in the UI instead of failing silently.
+#[no_mangle]
+pub extern "C" fn shelled_set_error_fn(handle: *mut c_void, cb: HostLogFn, ctx: *mut c_void) {
+    let _guard = InterpGuard::enter(handle);
+    if let Some(it) = interp_mut(handle) {
+        it.set_error_fn(Some((cb, ctx)));
     }
 }
 
@@ -90,7 +138,7 @@ pub extern "C" fn shelled_set_host_object_class_fn(
     handle: *mut c_void,
     cb: Option<HostObjectClassFn>,
 ) {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     if let Some(it) = interp_mut(handle) {
         it.bridge.host_object_class = cb;
     }
@@ -102,7 +150,7 @@ pub extern "C" fn shelled_set_class_resolver(
     cb: HostClassResolverFn,
     ctx: *mut c_void,
 ) {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     if let Some(it) = interp_mut(handle) {
         it.set_class_resolver(Some((cb, ctx)));
     }
@@ -118,7 +166,7 @@ pub extern "C" fn shelled_register_callbacks_batch(
     ctx: *mut c_void,
     cb: HostBridgeFn,
 ) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     if names.is_null() {
         return 0;
@@ -143,7 +191,7 @@ pub extern "C" fn shelled_register_callback(
     ctx: *mut c_void,
     cb: HostBridgeFn,
 ) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     let Some(name) = cstr_to_string(name) else { return 0 };
     it.bridge.register(&name, BridgeKind::HostCallback { cb, ctx })
@@ -155,7 +203,7 @@ pub extern "C" fn shelled_register_native_symbol(
     name: *const c_char,
     addr: u64,
 ) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     let Some(name) = cstr_to_string(name) else { return 0 };
     it.bridge.register(&name, BridgeKind::NativeAddr(addr))
@@ -181,7 +229,7 @@ pub extern "C" fn shelled_register_native_symbol_gp_arity(
     addr: u64,
     argc: u32,
 ) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     let Some(name) = cstr_to_string(name) else { return 0 };
     it.bridge.mark_gp_native_argc(addr, argc.min(9) as u8);
@@ -190,7 +238,7 @@ pub extern "C" fn shelled_register_native_symbol_gp_arity(
 
 #[no_mangle]
 pub extern "C" fn shelled_register_rust_libc(handle: *mut c_void, name: *const c_char) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     let Some(name) = cstr_to_string(name) else { return 0 };
     it.bridge.register(&name, BridgeKind::RustLibc)
@@ -198,7 +246,7 @@ pub extern "C" fn shelled_register_rust_libc(handle: *mut c_void, name: *const c
 
 #[no_mangle]
 pub extern "C" fn shelled_register_orig(handle: *mut c_void, native_imp: u64) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     it.bridge.register_orig(native_imp)
 }
@@ -211,23 +259,32 @@ pub extern "C" fn shelled_register_orig(handle: *mut c_void, native_imp: u64) ->
 /// `shelled_last_error` set.
 #[no_mangle]
 pub extern "C" fn shelled_dlopen(handle: *mut c_void, path: *const c_char, _flags: u64) -> u64 {
-    let _guard = InterpGuard::enter();
-    let Some(it) = interp_mut(handle) else { return 0 };
+    // Read the file and resolve the path string BEFORE taking the global
+    // interpreter lock so disk I/O does not block other guest executions
+    // on this thread (the lock is re-checked under the guard below).
     let Some(path) = cstr_to_string(path) else {
-        it.set_error("dlopen: null path".to_string());
+        let _guard = InterpGuard::enter(handle);
+        if let Some(it) = interp_mut(handle) {
+            it.set_error("dlopen: null path".to_string());
+        }
         return 0;
     };
+    let data = match std::fs::read(&path) {
+        Ok(d) => d,
+        Err(e) => {
+            let _guard = InterpGuard::enter(handle);
+            if let Some(it) = interp_mut(handle) {
+                it.set_error(format!("dlopen({path}): {e}"));
+            }
+            return 0;
+        }
+    };
+    let _guard = InterpGuard::enter(handle);
+    let Some(it) = interp_mut(handle) else { return 0 };
     if let Some(handle) = it.dlopen_by_path.get(&path) {
         return *handle;
     }
     let t0 = std::time::Instant::now();
-    let data = match std::fs::read(&path) {
-        Ok(d) => d,
-        Err(e) => {
-            it.set_error(format!("dlopen({path}): {e}"));
-            return 0;
-        }
-    };
     let image = match macho::load_dylib(it, &path, &data) {
         Ok(img) => img,
         Err(e) => {
@@ -270,7 +327,7 @@ pub extern "C" fn shelled_dlsym_export(
     image: c_int,
     symbol: *const c_char,
 ) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     let Some(symbol) = cstr_to_string(symbol) else {
         it.set_error("dlsym: null symbol".to_string());
@@ -298,26 +355,33 @@ pub extern "C" fn shelled_dlsym_export(
 /// (hooks/trampolines may still reference it); no-op success.
 #[no_mangle]
 pub extern "C" fn shelled_dlclose(handle: *mut c_void, _image_handle: u64) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let _ = handle;
     0
 }
 
 #[no_mangle]
 pub extern "C" fn shelled_load_dylib(handle: *mut c_void, path: *const c_char) -> c_int {
-    let _guard = InterpGuard::enter();
-    let Some(it) = interp_mut(handle) else { return -1 };
+    // Read the file before taking the interpreter lock (see shelled_dlopen).
     let Some(path) = cstr_to_string(path) else {
-        it.set_error("null path".to_string());
+        let _guard = InterpGuard::enter(handle);
+        if let Some(it) = interp_mut(handle) {
+            it.set_error("null path".to_string());
+        }
         return -1;
     };
     let data = match std::fs::read(&path) {
         Ok(d) => d,
         Err(e) => {
-            it.set_error(format!("cannot read {path}: {e}"));
+            let _guard = InterpGuard::enter(handle);
+            if let Some(it) = interp_mut(handle) {
+                it.set_error(format!("cannot read {path}: {e}"));
+            }
             return -1;
         }
     };
+    let _guard = InterpGuard::enter(handle);
+    let Some(it) = interp_mut(handle) else { return -1 };
     match macho::load_dylib(it, &path, &data) {
         Ok(image) => {
             let idx = it.images.len();
@@ -338,7 +402,7 @@ pub extern "C" fn shelled_load_dylib_bytes(
     data: *const u8,
     len: usize,
 ) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return -1 };
     if data.is_null() {
         it.set_error("null data".to_string());
@@ -361,7 +425,7 @@ pub extern "C" fn shelled_load_dylib_bytes(
 
 #[no_mangle]
 pub extern "C" fn shelled_run_constructors(handle: *mut c_void, image: c_int) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return -1 };
     let Some(img) = it.images.get(image as usize) else {
         it.set_error("bad image index".to_string());
@@ -386,7 +450,7 @@ pub extern "C" fn shelled_call_export(
     argc: usize,
     out: *mut u64,
 ) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return -1 };
     let Some(symbol) = cstr_to_string(symbol) else {
         it.set_error("null symbol".to_string());
@@ -432,7 +496,7 @@ pub extern "C" fn shelled_invoke_guest_args(
     args: *const u64,
     argc: usize,
 ) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     let slice = if args.is_null() || argc == 0 {
         &[][..]
@@ -462,7 +526,7 @@ pub extern "C" fn shelled_invoke_guest_args_fp(
     qargc: usize,
     out_regs: *mut u64,
 ) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     let result = it.invoke_guest_raw(guest_addr, xargs, xargc, qargs, qargc);
     match result {
@@ -503,7 +567,7 @@ pub extern "C" fn shelled_invoke_guest_args_fp(
 
 #[no_mangle]
 pub extern "C" fn shelled_set_max_steps(handle: *mut c_void, steps: u64) {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     if let Some(it) = interp_mut(handle) {
         it.max_steps = steps;
     }
@@ -511,7 +575,7 @@ pub extern "C" fn shelled_set_max_steps(handle: *mut c_void, steps: u64) {
 
 #[no_mangle]
 pub extern "C" fn shelled_last_error(handle: *mut c_void) -> *const c_char {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else {
         return b"<null interpreter>\0".as_ptr() as *const c_char;
     };
@@ -523,7 +587,7 @@ pub extern "C" fn shelled_last_error(handle: *mut c_void) -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn shelled_guest_read_cstr(handle: *mut c_void, addr: u64) -> *const c_char {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return b"\0".as_ptr() as *const c_char };
     match it.mem.read_cstr(addr) {
         Ok(s) => it.scratch(s),
@@ -536,7 +600,7 @@ pub extern "C" fn shelled_guest_read_cstr(handle: *mut c_void, addr: u64) -> *co
 
 #[no_mangle]
 pub extern "C" fn shelled_guest_write_cstr(handle: *mut c_void, s: *const c_char) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     let Some(s) = cstr_to_string(s) else { return 0 };
     let mut bytes = s.into_bytes();
@@ -562,7 +626,7 @@ pub extern "C" fn shelled_guest_read_bytes(
     buf: *mut u8,
     len: usize,
 ) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return -1 };
     if buf.is_null() {
         return -1;
@@ -590,7 +654,7 @@ pub extern "C" fn shelled_guest_write_bytes(
     buf: *const u8,
     len: usize,
 ) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return -1 };
     if buf.is_null() {
         return -1;
@@ -607,7 +671,7 @@ pub extern "C" fn shelled_guest_write_bytes(
 
 #[no_mangle]
 pub extern "C" fn shelled_guest_read_u64(handle: *mut c_void, addr: u64, out: *mut u64) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return -1 };
     match memory::to_offset(addr).and_then(|off| it.mem.read_u64(off).ok()) {
         Some(v) => {
@@ -622,7 +686,7 @@ pub extern "C" fn shelled_guest_read_u64(handle: *mut c_void, addr: u64, out: *m
 
 #[no_mangle]
 pub extern "C" fn shelled_guest_write_u64(handle: *mut c_void, addr: u64, v: u64) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return -1 };
     match memory::to_offset(addr) {
         Some(off) => match it.mem.write_u64(off, v) {
@@ -638,14 +702,14 @@ pub extern "C" fn shelled_guest_write_u64(handle: *mut c_void, addr: u64, v: u64
 
 #[no_mangle]
 pub extern "C" fn shelled_guest_alloc(handle: *mut c_void, size: usize, align: usize) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     it.guest_alloc(size, align).unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn shelled_image_export_count(handle: *mut c_void, image: c_int) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return -1 };
     match it.images.get(image as usize) {
         Some(img) => img.exports.len() as c_int,
@@ -659,7 +723,7 @@ pub extern "C" fn shelled_image_export_name(
     image: c_int,
     index: c_int,
 ) -> *const c_char {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return b"\0".as_ptr() as *const c_char };
     let Some(img) = it.images.get(image as usize) else {
         return b"\0".as_ptr() as *const c_char;
@@ -689,7 +753,7 @@ pub extern "C" fn shelled_guest_base() -> u64 {
 
 #[no_mangle]
 pub extern "C" fn shelled_set_block_isa(handle: *mut c_void, kind: c_int, addr: u64) {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return };
     if kind >= 0 {
         it.note_block_isa(kind as usize, addr);
@@ -698,7 +762,7 @@ pub extern "C" fn shelled_set_block_isa(handle: *mut c_void, kind: c_int, addr: 
 
 #[no_mangle]
 pub extern "C" fn shelled_guest_is_mapped(handle: *mut c_void) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     if it.mem.is_host_mapped() { 1 } else { 0 }
 }
@@ -708,7 +772,7 @@ pub extern "C" fn shelled_guest_is_mapped(handle: *mut c_void) -> c_int {
 /// returned unchanged.
 #[no_mangle]
 pub extern "C" fn shelled_objc_resolve_class(handle: *mut c_void, ptr: u64) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return ptr };
     it.objc_resolve_class_ptr(ptr)
 }
@@ -717,7 +781,7 @@ pub extern "C" fn shelled_objc_resolve_class(handle: *mut c_void, ptr: u64) -> u
 /// object (host NSString / host block); other values pass through.
 #[no_mangle]
 pub extern "C" fn shelled_objc_translate_addr(handle: *mut c_void, addr: u64) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return addr };
     crate::objc::translate_for_host(it, addr)
 }
@@ -731,7 +795,7 @@ pub extern "C" fn shelled_objc_snapshot_block(
     guest_block: u64,
     out_invoke: *mut u64,
 ) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     match crate::objc::snapshot_guest_block(it, guest_block) {
         Some((snap, invoke)) => {
@@ -752,7 +816,7 @@ pub extern "C" fn shelled_objc_translate_args(
     args: *mut u64,
     count: usize,
 ) {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return };
     if args.is_null() {
         return;
@@ -806,7 +870,7 @@ pub extern "C" fn shelled_class_pages_ptr(
 /// it; subsequent calls return 0.
 #[no_mangle]
 pub extern "C" fn shelled_dispatch_once_begin(handle: *mut c_void, predicate: u64) -> c_int {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 1 };
     if it.dispatch_once_done.contains(&predicate) {
         0
@@ -820,7 +884,7 @@ pub extern "C" fn shelled_dispatch_once_begin(handle: *mut c_void, predicate: u6
 /// Host ObjC Class registered for a guest-defined class name, or 0.
 #[no_mangle]
 pub extern "C" fn shelled_objc_host_class_named(handle: *mut c_void, name: *const c_char) -> u64 {
-    let _guard = InterpGuard::enter();
+    let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
     let Some(name) = cstr_to_string(name) else { return 0 };
     it.objc_host_class_named(&name)

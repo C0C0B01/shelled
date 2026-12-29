@@ -70,6 +70,12 @@ pub struct GuestMemory {
     backing: Backing,
     /// Cached backing pointer (stable for the lifetime of the allocation).
     raw: *mut u8,
+    /// Guest base captured at construction. Identical to the global base
+    /// in all realistic layouts (the global only changes when the first
+    /// claimant is dropped while others are alive). Hot paths read this
+    /// plain field instead of an atomic so the compiler can keep it in a
+    /// register and CSE multiple translations per instruction.
+    base: u64,
     /// Per-page write generation (4 KiB pages). Bumped by every guest write;
     /// decoded blocks record the generation of the pages they cover and
     /// are re-decoded when it changes, so self-modifying code (and any
@@ -174,7 +180,7 @@ impl GuestMemory {
             for &candidate in GUEST_BASE_CANDIDATES {
                 if let Some(ptr) = unsafe { sysmap::map_at(candidate, map_len) } {
                     set_guest_base(candidate);
-                    return GuestMemory { backing: Backing::Mmap { ptr }, raw: ptr, code_gen: [0; CODE_PAGES] };
+                    return GuestMemory { backing: Backing::Mmap { ptr }, raw: ptr, base: candidate, code_gen: [0; CODE_PAGES] };
                 }
             }
             // Fixed bases all collided with existing mappings (ASLR varies
@@ -182,7 +188,7 @@ impl GuestMemory {
             // addresses are still real mapped host addresses.
             if let Some((ptr, base)) = unsafe { sysmap::map_anywhere(map_len) } {
                 set_guest_base(base);
-                return GuestMemory { backing: Backing::Mmap { ptr }, raw: ptr, code_gen: [0; CODE_PAGES] };
+                return GuestMemory { backing: Backing::Mmap { ptr }, raw: ptr, base, code_gen: [0; CODE_PAGES] };
             }
             // Last resort: use a high address that cannot collide with host
             // pointers for internal Vec-backed addresses.
@@ -191,7 +197,10 @@ impl GuestMemory {
         }
         let mut vec = vec![0u8; total];
         let raw = vec.as_mut_ptr();
-        GuestMemory { backing: Backing::Vec { _data: vec }, raw, code_gen: [0; CODE_PAGES] }
+        // The global base is process-stable in the common layout; reuse it
+        // so the Vec-backed memory stays consistent with FFI classification.
+        let base = guest_base();
+        GuestMemory { backing: Backing::Vec { _data: vec }, raw, base, code_gen: [0; CODE_PAGES] }
     }
 
     #[inline(always)]
@@ -212,6 +221,28 @@ impl GuestMemory {
     #[inline(always)]
     pub fn raw_mut_ptr(&mut self) -> *mut u8 {
         self.raw
+    }
+
+    /// Guest base for this instance (plain field, no atomic load).
+    #[inline(always)]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Offset → guest address without touching the global atomic.
+    #[inline(always)]
+    pub fn addr(&self, offset: usize) -> u64 {
+        self.base.wrapping_add(offset as u64)
+    }
+
+    /// Guest address → offset without touching the global atomic.
+    #[inline(always)]
+    pub fn off(&self, addr: u64) -> Option<usize> {
+        let off = addr.wrapping_sub(self.base) as usize;
+        if off >= MEM_SIZE {
+            return None;
+        }
+        Some(off)
     }
 
     #[inline(always)]

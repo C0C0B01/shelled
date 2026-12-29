@@ -1,9 +1,8 @@
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{ArgAction, Parser};
 use flate2::read::GzDecoder;
@@ -93,6 +92,71 @@ fn resolve_asset(
     })
 }
 
+/// A file destined for the output zip (Frameworks/PlugIns contents).
+struct NewEntry {
+    name: String,
+    data: Vec<u8>,
+    mode: u32,
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Choose compression for an added entry: incompressible media is stored,
+/// everything else gets the fastest deflate level (patch latency > size).
+fn entry_options(mode: u32, rel_name: &str) -> zip::write::SimpleFileOptions {
+    let ext = std::path::Path::new(rel_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stored = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "mp4" | "m4v"
+            | "mov" | "m4a" | "aac" | "mp3" | "wav" | "pdf" | "zst" | "xz" | "gz"
+            | "bz2" | "woff2" | "car" | "nib" | "storyboardc" | "ttf" | "otf"
+    );
+    let options = zip::write::SimpleFileOptions::default()
+        .unix_permissions(mode)
+        .compression_level(if stored { None } else { Some(1) });
+    if stored {
+        options.compression_method(zip::CompressionMethod::Stored)
+    } else {
+        options.compression_method(zip::CompressionMethod::Deflated)
+    }
+}
+
+/// Executable-bit heuristic matching the previous packer: executables,
+/// dylibs and extensionless files get 755, everything else 644.
+fn entry_mode(rel_name: &str, is_dylib: bool) -> u32 {
+    let ext = std::path::Path::new(rel_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if is_dylib || ext == "dylib" || ext.is_empty() {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+/// Serialize a plist preserving the source format (binary stays binary,
+/// XML stays XML) instead of always expanding to XML.
+fn serialize_plist(value: &plist::Value, binary: bool) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let res = if binary {
+        plist::to_writer_binary(&mut buf, value)
+    } else {
+        plist::to_writer_xml(&mut buf, value)
+    };
+    res.map_err(|e| format!("serialize plist: {e}"))?;
+    Ok(buf)
+}
+
 fn patch_ipa(cli: Cli) -> Result<(), String> {
     if !cli.ipa.is_file() {
         return Err(format!("IPA not found: {}", cli.ipa.display()));
@@ -118,16 +182,13 @@ fn patch_ipa(cli: Cli) -> Result<(), String> {
             .unwrap_or("app");
         cli.ipa.with_file_name(format!("{stem}-shelled.ipa"))
     });
-
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!("shelled-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(&tmp).map_err(|e| format!("create temp dir: {e}"))?;
-    let result = patch_ipa_inner(&cli, &runtime, &ellekit, &out, &tmp);
-    let _ = fs::remove_dir_all(&tmp);
-    result
+    if same_file(&cli.ipa, &out) {
+        return Err(format!(
+            "--out {} would overwrite the input IPA; choose a different path",
+            out.display()
+        ));
+    }
+    patch_ipa_inner(&cli, &runtime, &ellekit, &out)
 }
 
 fn patch_ipa_inner(
@@ -135,28 +196,60 @@ fn patch_ipa_inner(
     runtime: &[u8],
     ellekit: &[u8],
     out: &Path,
-    root: &Path,
 ) -> Result<(), String> {
-    extract_ipa(&cli.ipa, root)?;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
 
-    let payload = root.join("Payload");
-    let apps: Vec<PathBuf> = fs::read_dir(&payload)
-        .map_err(|e| format!("read {}: {e}", payload.display()))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.extension().map_or(false, |x| x == "app"))
-        .collect();
-    if apps.len() != 1 {
-        return Err(format!(
-            "expected exactly one Payload/*.app, found {}",
-            apps.len()
-        ));
+    // Streaming zip-to-zip transform: untouched entries are raw-copied
+    // (no inflate/deflate/CRC), only Info.plist and the main executable are
+    // patched, and new Frameworks/PlugIns entries are appended.
+    let src_file = File::open(&cli.ipa).map_err(|e| format!("open {}: {e}", cli.ipa.display()))?;
+    let mut archive =
+        zip::ZipArchive::new(src_file).map_err(|e| format!("read ipa zip: {e}"))?;
+
+    // Locate the app bundle: exactly one Payload/<X>.app with an Info.plist.
+    let mut info_entry: Option<String> = None;
+    let mut app_dir: Option<String> = None;
+    for i in 0..archive.len() {
+        let name = archive
+            .by_index_raw(i)
+            .map_err(|e| format!("read zip entry: {e}"))?
+            .name()
+            .to_string();
+        if let Some(rest) = name.strip_prefix("Payload/") {
+            let mut parts = rest.splitn(2, '/');
+            let app = parts.next().unwrap_or("");
+            let file = parts.next().unwrap_or("");
+            if !app.is_empty() && app.ends_with(".app") && file == "Info.plist" {
+                if info_entry.is_some() {
+                    return Err(format!(
+                        "multiple app bundles found (Payload/{app}); expected exactly one"
+                    ));
+                }
+                info_entry = Some(name.clone());
+                app_dir = Some(format!("Payload/{app}/"));
+            }
+        }
     }
-    let app = &apps[0];
+    let Some(info_entry) = info_entry else {
+        return Err("no Payload/*.app/Info.plist found in the IPA".to_string());
+    };
+    let app_dir = app_dir.unwrap();
 
-    let info_path = app.join("Info.plist");
-    let mut info = plist::Value::from_file(&info_path)
-        .map_err(|e| format!("read {}: {e}", info_path.display()))?;
+    // Parse the app Info.plist, capture the executable name and rewrite
+    // bundle id / display name in memory (format preserved).
+    let info_bytes = {
+        let mut zf = archive
+            .by_name(&info_entry)
+            .map_err(|e| format!("read {info_entry}: {e}"))?;
+        let mut buf = Vec::with_capacity(zf.size() as usize);
+        zf.read_to_end(&mut buf)
+            .map_err(|e| format!("read {info_entry}: {e}"))?;
+        buf
+    };
+    let info_binary = info_bytes.starts_with(b"bplist");
+    let mut info: plist::Value = plist::Value::from_reader(Cursor::new(&info_bytes))
+        .map_err(|e| format!("parse {info_entry}: {e}"))?;
 
     let old_bundle_id = info
         .as_dictionary()
@@ -173,7 +266,6 @@ fn patch_ipa_inner(
             .and_then(|v| v.as_string())
             .ok_or_else(|| "Info.plist has no CFBundleExecutable".to_string())?
             .to_string();
-
         if let Some(bundle_id) = &cli.bundle_id {
             dict.insert(
                 "CFBundleIdentifier".to_string(),
@@ -192,73 +284,92 @@ fn patch_ipa_inner(
         }
         exe_name
     };
+    let patched_info_bytes =
+        serialize_plist(&info, info_binary).map_err(|e| format!("re-serialize Info.plist: {e}"))?;
+    let exe_entry = format!("{app_dir}{exe_name}");
 
-    if cli.bundle_id.is_some() || cli.display_name.is_some() {
-        info.to_file_xml(&info_path)
-            .map_err(|e| format!("write {}: {e}", info_path.display()))?;
+    // Collect injected Frameworks content in memory: deb tweaks + the
+    // embedded runtime and ElleKit, with dependency rewriting applied.
+    let fw_prefix = format!("{app_dir}Frameworks/");
+    let mut fw_files: Vec<NewEntry> = Vec::new();
+    for deb in cli.deb.iter() {
+        extract_deb_tweaks(deb, &fw_prefix, &mut fw_files)?;
     }
+    fw_files.push(NewEntry {
+        name: format!("{fw_prefix}libellekit.dylib"),
+        data: ellekit.to_vec(),
+        mode: 0o755,
+    });
+    fw_files.push(NewEntry {
+        name: format!("{fw_prefix}ShelledRuntime.dylib"),
+        data: runtime.to_vec(),
+        mode: 0o755,
+    });
+    for entry in &mut fw_files {
+        rewrite_deps_in_memory(&mut entry.data, &entry.name)?;
+    }
+    let mut tweak_names: Vec<String> = fw_files
+        .iter()
+        .map(|e| e.name.strip_prefix(&fw_prefix).unwrap_or(&e.name).to_string())
+        .filter(|rel| {
+            rel.ends_with(".dylib")
+                && rel != "libellekit.dylib"
+                && rel != "ShelledRuntime.dylib"
+        })
+        .collect();
+    tweak_names.sort();
 
-    let exe = app.join(&exe_name);
-    if !exe.is_file() {
-        return Err(format!("executable {} not found", exe.display()));
-    }
+    // New entries override same-named source entries (the input may already
+    // have been patched once); dedupe within the set too, last one wins.
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    fw_files.retain(|e| seen.insert(e.name.clone()));
 
-    // Stage all tweak dylibs/support files from the deb packages plus Shelled's
-    // runtime and ElleKit into one frameworks directory.
-    let frameworks_stage = root.join("frameworks-stage");
-    fs::create_dir_all(&frameworks_stage)
-        .map_err(|e| format!("mkdir {}: {e}", frameworks_stage.display()))?;
-    for (i, deb) in cli.deb.iter().enumerate() {
-        extract_deb_tweaks(deb, &frameworks_stage, &root.join(format!("deb-{i}")))?;
-    }
-    fs::write(frameworks_stage.join("libellekit.dylib"), ellekit)
-        .map_err(|e| format!("write libellekit.dylib: {e}"))?;
-    fs::write(frameworks_stage.join("ShelledRuntime.dylib"), runtime)
-        .map_err(|e| format!("write ShelledRuntime.dylib: {e}"))?;
-
-    // Embed any app extensions before rewriting nested bundle IDs.
-    for ext in &cli.extensions {
-        embed_extension(app, ext)?;
-    }
-    if let Some(new_id) = &cli.bundle_id {
-        rewrite_extension_bundles(app, old_bundle_id.as_deref().unwrap_or(""), new_id)?;
-    }
-
-    let frameworks_dst = app.join("Frameworks");
-    fs::create_dir_all(&frameworks_dst).map_err(|e| format!("mkdir Frameworks: {e}"))?;
-    copy_tree(&frameworks_stage, &frameworks_dst, "Frameworks", true)?;
-    rewrite_framework_dependencies(&frameworks_dst)?;
-
-    let mut staged_files = Vec::new();
-    collect_files(&frameworks_stage, &mut staged_files)?;
-    let mut tweak_dylibs = Vec::new();
-    for path in staged_files {
-        if path.extension().and_then(|e| e.to_str()) != Some("dylib") {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&frameworks_stage)
-            .unwrap_or(&path)
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
-        if rel == "libellekit.dylib" || rel == "ShelledRuntime.dylib" {
-            continue;
-        }
-        tweak_dylibs.push(rel);
-    }
-    tweak_dylibs.sort();
     let mut loads = vec![
         LIBELLEKIT_INSTALL_NAME.to_string(),
         RUNTIME_INSTALL_NAME.to_string(),
     ];
-    for rel in &tweak_dylibs {
+    for rel in &tweak_names {
         loads.push(format!("@executable_path/Frameworks/{rel}"));
     }
     let rpaths = vec!["@executable_path/Frameworks".to_string()];
 
-    let (slices, added_rpaths) = patch_macho(&exe, &loads, &rpaths)?;
+    // Collect extension bundles (files under PlugIns/<name>/) in memory,
+    // rewriting their bundle ids when a new parent bundle id was requested.
+    let mut ext_files: Vec<NewEntry> = Vec::new();
+    for ext in &cli.extensions {
+        let ext_name = ext
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("invalid extension path {}", ext.display()))?;
+        let prefix = format!("{app_dir}PlugIns/{ext_name}/");
+        collect_extension_entries(ext, &prefix, cli.bundle_id.as_deref(), old_bundle_id.as_deref().unwrap_or(""), &mut ext_files)?;
+    }
+
+    // Combined override set: later additions replace same-named source
+    // entries and each other (re-patching an already-patched IPA).
+    let mut new_names: HashSet<String> = HashSet::new();
+    for e in &fw_files {
+        new_names.insert(e.name.clone());
+    }
+    let mut seen_ext = HashSet::new();
+    ext_files.retain(|e| seen_ext.insert(e.name.clone()) && !new_names.contains(&e.name));
+    for e in &ext_files {
+        new_names.insert(e.name.clone());
+    }
+
+    // Read the main executable and patch its load commands in memory.
+    let exe_patched = {
+        let mut zf = archive
+            .by_name(&exe_entry)
+            .map_err(|e| format!("read {exe_entry}: {e}"))?;
+        let mut data = Vec::with_capacity(zf.size() as usize);
+        zf.read_to_end(&mut data)
+            .map_err(|e| format!("read {exe_entry}: {e}"))?;
+        data
+    };
+    let mut exe_data = exe_patched;
+    let (slices, added_rpaths) = patch_macho_mem(&mut exe_data, &loads, &rpaths)?;
     println!(
         "patched {exe_name}: +{} LC_LOAD_DYLIB, +{} LC_RPATH ({slices} arm64 slice(s))",
         loads.len(),
@@ -268,43 +379,136 @@ fn patch_ipa_inner(
         println!("  load {load}");
     }
 
-    out.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(fs::create_dir_all)
-        .transpose()
-        .map_err(|e| format!("mkdir {}: {e}", out.display()))?;
+    // --- Write the output zip ---
+    let out_file = File::create(out).map_err(|e| format!("create {}: {e}", out.display()))?;
+    let mut writer = ZipWriter::new(out_file);
 
-    zip_payload(root, out, &exe)?;
+    for i in 0..archive.len() {
+        let mut zf = archive
+            .by_index(i)
+            .map_err(|e| format!("read zip entry {i}: {e}"))?;
+        let name = zf.name().to_string();
+        if name == info_entry {
+            let mut opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(1));
+            if let Some(mode) = zf.unix_mode() {
+                opts = opts.unix_permissions(mode);
+            }
+            writer
+                .start_file(&name, opts)
+                .map_err(|e| format!("zip {name}: {e}"))?;
+            writer
+                .write_all(&patched_info_bytes)
+                .map_err(|e| format!("zip write {name}: {e}"))?;
+        } else if name == exe_entry {
+            writer
+                .start_file(&name, entry_options(0o755, &name))
+                .map_err(|e| format!("zip {name}: {e}"))?;
+            writer
+                .write_all(&exe_data)
+                .map_err(|e| format!("zip write {name}: {e}"))?;
+        } else {
+            if new_names.contains(&name) {
+                // Overridden by a newly added entry (e.g. re-patching an
+                // already-patched IPA): skip the stale copy.
+                continue;
+            }
+            writer
+                .raw_copy_file(zf)
+                .map_err(|e| format!("raw copy {name}: {e}"))?;
+        }
+    }
+    for entry in fw_files.iter() {
+        writer
+            .start_file(&entry.name, entry_options(entry.mode, &entry.name))
+            .map_err(|e| format!("zip {}: {e}", entry.name))?;
+        writer
+            .write_all(&entry.data)
+            .map_err(|e| format!("zip write {}: {e}", entry.name))?;
+    }
+    for entry in ext_files.iter() {
+        writer
+            .start_file(&entry.name, entry_options(entry.mode, &entry.name))
+            .map_err(|e| format!("zip {}: {e}", entry.name))?;
+        writer
+            .write_all(&entry.data)
+            .map_err(|e| format!("zip write {}: {e}", entry.name))?;
+    }
+    writer.finish().map_err(|e| format!("finish zip: {e}"))?;
     let size = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
     println!("wrote {} ({size} bytes)", out.display());
     Ok(())
 }
 
+/// Rewrite Mach-O dependency strings to the embedded ElleKit install name
+/// for an in-memory dylib (thin or fat).
+fn rewrite_deps_in_memory(data: &mut [u8], label: &str) -> Result<(), String> {
+    let slices = macho_slice_ranges(data);
+    if slices.is_empty() {
+        return Ok(()); // not a Mach-O (bundle resource etc.)
+    }
+    let mut changed = Vec::new();
+    for (base, size) in slices {
+        rewrite_dep_slice(data, base, size, &mut changed)?;
+    }
+    if !changed.is_empty() {
+        for (old, new) in changed {
+            println!("  {label}: dependency {old} -> {new}");
+        }
+    }
+    Ok(())
+}
+
 // --- .deb (ar + tar) extraction --------------------------------------------
 
-fn parse_ar(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    if !data.starts_with(b"!<arch>\n") {
+
+
+
+/// Locate the `data.tar*` member of an ar archive by scanning member
+/// headers with seeks, returning (name, data offset, data size). Nothing
+/// is copied: members are skipped in place.
+fn find_ar_data_member(file: &mut File) -> Result<Option<(String, u64, u64)>, String> {
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)
+        .map_err(|e| format!("read ar magic: {e}"))?;
+    if &magic != b"!<arch>\n" {
         return Err("deb is not an ar archive".to_string());
     }
-    let mut pos = 8usize;
-    let mut members = Vec::new();
-    while pos < data.len() {
-        if data[pos..]
-            .iter()
-            .all(|&b| b == b'\n' || b == b' ' || b == 0)
-        {
+    let mut pos = 8u64;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("stat deb: {e}"))?
+        .len();
+    let mut buf = [0u8; 60];
+    while pos < len {
+        if file.seek(SeekFrom::Start(pos)).is_err() {
             break;
         }
-        if pos + 60 > data.len() {
+        // A padding/terminator block ends the scan.
+        let mut probe = [0u8; 1];
+        match file.read_exact(&mut probe) {
+            Ok(()) => {}
+            Err(_) => break,
+        }
+        if !(probe[0] == b'\n' || probe[0] == b' ' || probe[0] == 0) {
+            // Real member header starts here.
+            file.seek(SeekFrom::Start(pos))
+                .map_err(|e| format!("seek deb: {e}"))?;
+        } else {
+            break;
+        }
+        if pos + 60 > len {
             return Err("truncated ar member header".to_string());
         }
-        let hdr = &data[pos..pos + 60];
-        if &hdr[58..60] != b"`\n" {
+        file.read_exact(&mut buf)
+            .map_err(|e| format!("read ar header: {e}"))?;
+        if &buf[58..60] != b"`\n" {
             return Err("invalid ar member header".to_string());
         }
-        let mut name = String::from_utf8_lossy(&hdr[0..16]).trim_end().to_string();
-        let size_field = String::from_utf8_lossy(&hdr[48..58]);
-        let mut size: usize = size_field
+        let mut name = String::from_utf8_lossy(&buf[0..16]).trim_end().to_string();
+        let size_field = String::from_utf8_lossy(&buf[48..58]).to_string();
+        let mut size: u64 = size_field
             .trim()
             .parse()
             .map_err(|e| format!("invalid ar member size '{size_field}': {e}"))?;
@@ -313,343 +517,155 @@ fn parse_ar(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             let name_len: usize = name[3..]
                 .parse()
                 .map_err(|e| format!("invalid BSD ar name length: {e}"))?;
-            if pos + name_len > data.len() || name_len > size {
+            if pos + name_len as u64 > len || name_len as u64 > size {
                 return Err("truncated BSD ar member name".to_string());
             }
-            name = String::from_utf8_lossy(&data[pos..pos + name_len])
+            let mut name_buf = vec![0u8; name_len];
+            file.read_exact(&mut name_buf)
+                .map_err(|e| format!("read ar name: {e}"))?;
+            name = String::from_utf8_lossy(&name_buf)
                 .trim_end_matches('\0')
                 .to_string();
-            pos += name_len;
-            size -= name_len;
-        }
-        if pos + size > data.len() {
-            return Err(format!("truncated ar member {name}"));
+            pos += name_len as u64;
+            size -= name_len as u64;
         }
         let name = name.trim_end_matches('/').to_string();
-        members.push((name, data[pos..pos + size].to_vec()));
+        if name.starts_with("data.tar") {
+            return Ok(Some((name, pos, size)));
+        }
         pos += size;
         if pos % 2 == 1 {
             pos += 1;
         }
     }
-    Ok(members)
+    Ok(None)
 }
 
-fn decompress_deb_data(member_name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    if member_name.ends_with(".gz") {
-        GzDecoder::new(data)
-            .read_to_end(&mut out)
-            .map_err(|e| format!("gzip decompress {member_name}: {e}"))?;
-    } else if member_name.ends_with(".xz") {
-        lzma_rs::xz_decompress(&mut Cursor::new(data), &mut out)
-            .map_err(|e| format!("xz decompress {member_name}: {e}"))?;
-    } else if member_name.ends_with(".lzma") {
-        lzma_rs::lzma_decompress(&mut Cursor::new(data), &mut out)
-            .map_err(|e| format!("lzma decompress {member_name}: {e}"))?;
-    } else if member_name.ends_with(".tar") {
-        out.extend_from_slice(data);
-    } else {
-        return Err(format!("unsupported deb data compression: {member_name}"));
-    }
-    Ok(out)
-}
-
-fn find_dirs_named(dir: &Path, target: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
-        .map_err(|e| format!("read {}: {e}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("read {}: {e}", dir.display()))?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let path = entry.path();
-        if path.is_dir() {
-            if entry.file_name().to_string_lossy() == target {
-                out.push(path.clone());
-            }
-            find_dirs_named(&path, target, out)?;
-        }
-    }
-    Ok(())
-}
-
-fn extract_deb_tweaks(deb: &Path, frameworks_stage: &Path, tmp: &Path) -> Result<(), String> {
-    let data = fs::read(deb).map_err(|e| format!("read {}: {e}", deb.display()))?;
-    let members = parse_ar(&data)?;
-    let (data_name, data_bytes) = members
-        .into_iter()
-        .find(|(name, _)| name.starts_with("data.tar"))
+fn extract_deb_tweaks(
+    deb: &Path,
+    entry_prefix: &str,
+    out: &mut Vec<NewEntry>,
+) -> Result<(), String> {
+    let mut file =
+        File::open(deb).map_err(|e| format!("open {}: {e}", deb.display()))?;
+    let (data_name, off, size) = find_ar_data_member(&mut file)?
         .ok_or_else(|| format!("{}: no data.tar member in deb", deb.display()))?;
-    let tar_bytes = decompress_deb_data(&data_name, &data_bytes)?;
 
-    fs::create_dir_all(tmp).map_err(|e| format!("mkdir {}: {e}", tmp.display()))?;
-    let mut archive = Archive::new(Cursor::new(tar_bytes));
+    // Position at the data member payload. Stream the tar: gzip/tar decode
+    // directly from the file; xz needs an in-memory buffer for the
+    // decompressed tar (tweak debs are small), but no temp unpack tree
+    // either way.
+    file.seek(SeekFrom::Start(off))
+        .map_err(|e| format!("seek deb: {e}"))?;
+    let tar_stream: Box<dyn Read> = if data_name.ends_with(".gz") {
+        Box::new(GzDecoder::new(Read::by_ref(&mut file).take(size)))
+    } else if data_name.ends_with(".xz") {
+        let mut out = Vec::new();
+        let mut member = Cursor::new({
+            let mut buf = Vec::with_capacity(size as usize);
+            Read::by_ref(&mut file).take(size).read_to_end(&mut buf)
+                .map_err(|e| format!("read {data_name}: {e}"))?;
+            buf
+        });
+        lzma_rs::xz_decompress(&mut member, &mut out)
+            .map_err(|e| format!("xz decompress {data_name}: {e}"))?;
+        Box::new(Cursor::new(out))
+    } else if data_name.ends_with(".lzma") {
+        let mut out = Vec::new();
+        let mut member = Cursor::new({
+            let mut buf = Vec::with_capacity(size as usize);
+            Read::by_ref(&mut file).take(size).read_to_end(&mut buf)
+                .map_err(|e| format!("read {data_name}: {e}"))?;
+            buf
+        });
+        lzma_rs::lzma_decompress(&mut member, &mut out)
+            .map_err(|e| format!("lzma decompress {data_name}: {e}"))?;
+        Box::new(Cursor::new(out))
+    } else if data_name.ends_with(".tar") {
+        Box::new(Read::by_ref(&mut file).take(size))
+    } else {
+        return Err(format!("unsupported deb data compression: {data_name}"));
+    };
+
+    // Collect only entries under a DynamicLibraries directory; contents of
+    // DynamicLibraries/* merge at the prefix root, matching the previous
+    // full-unpack + copy_tree behavior.
+    let mut archive = Archive::new(tar_stream);
     let entries = archive
         .entries()
         .map_err(|e| format!("read {} data tar: {e}", deb.display()))?;
+    let mut mapped_entries = 0usize;
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("read {} data tar entry: {e}", deb.display()))?;
-        let unpacked = entry
-            .unpack_in(tmp)
-            .map_err(|e| format!("extract {} entry: {e}", deb.display()))?;
-        if !unpacked {
-            return Err(format!("{}: unsafe tar entry path", deb.display()));
+        let path = entry
+            .path()
+            .map_err(|e| format!("read tar entry path: {e}"))?
+            .into_owned();
+        // Path-safety: reject absolute and traversal components outright.
+        let mut unsafe_path = path.is_absolute();
+        for comp in path.components() {
+            if matches!(comp, std::path::Component::ParentDir) {
+                unsafe_path = true;
+            }
         }
+        if unsafe_path {
+            return Err(format!("{}: unsafe tar entry path {path:?}", deb.display()));
+        }
+        // Find the DynamicLibraries component and remap everything after it.
+        let mut saw_lib_dir = false;
+        let mut rel: Vec<std::ffi::OsString> = Vec::new();
+        for comp in Path::new(&path).components() {
+            if saw_lib_dir {
+                rel.push(comp.as_os_str().to_os_string());
+            } else if comp.as_os_str() == "DynamicLibraries" {
+                saw_lib_dir = true;
+            }
+        }
+        if !saw_lib_dir {
+            continue;
+        }
+        let rel_name = rel
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_name.is_empty() {
+            continue; // the DynamicLibraries directory itself
+        }
+        let ty = entry.header().entry_type();
+        if ty.is_dir() {
+            continue; // files only; parents are implicit in the zip layout
+        }
+        if ty.is_symlink() {
+            return Err(format!(
+                "{}: symlink tar entries are not supported in memory ({path:?})",
+                deb.display()
+            ));
+        }
+        let mut data = Vec::new();
+        entry
+            .read_to_end(&mut data)
+            .map_err(|e| format!("read {} tar entry {path:?}: {e}", deb.display()))?;
+        let mode = entry.header().mode().ok().unwrap_or(0o644) & 0o777;
+        out.push(NewEntry {
+            name: format!("{entry_prefix}{rel_name}"),
+            data,
+            mode: if mode & 0o111 != 0 { mode } else { entry_mode(&rel_name, false) },
+        });
+        mapped_entries += 1;
     }
-
-    let mut lib_dirs = Vec::new();
-    find_dirs_named(tmp, "DynamicLibraries", &mut lib_dirs)?;
-    if lib_dirs.is_empty() {
+    if mapped_entries == 0 {
         return Err(format!(
             "{}: no MobileSubstrate/DynamicLibraries directory found",
             deb.display()
         ));
     }
     println!(
-        "deb {}: {} DynamicLibraries dir(s)",
-        deb.display(),
-        lib_dirs.len()
+        "deb {}: {mapped_entries} DynamicLibraries entries",
+        deb.display()
     );
-    for dir in lib_dirs {
-        copy_tree(&dir, frameworks_stage, "Frameworks", false)?;
-    }
     Ok(())
 }
-
-fn embed_extension(app: &Path, ext: &Path) -> Result<(), String> {
-    let name = ext
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| format!("invalid extension path {}", ext.display()))?;
-    let plug_ins = app.join("PlugIns");
-    fs::create_dir_all(&plug_ins).map_err(|e| format!("mkdir PlugIns: {e}"))?;
-    let dst = plug_ins.join(name);
-    if dst.exists() {
-        fs::remove_dir_all(&dst).map_err(|e| format!("remove {}: {e}", dst.display()))?;
-    }
-    copy_tree(ext, &dst, &format!("PlugIns/{name}"), true)?;
-    Ok(())
-}
-
-fn copy_tree(src: &Path, dst: &Path, label: &str, log: bool) -> Result<(), String> {
-    let mut entries: Vec<fs::DirEntry> = fs::read_dir(src)
-        .map_err(|e| format!("read {}: {e}", src.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("read {}: {e}", src.display()))?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            fs::create_dir_all(&to).map_err(|e| format!("mkdir {}: {e}", to.display()))?;
-            copy_tree(&from, &to, label, log)?;
-        } else if from.is_file() {
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-            }
-            fs::copy(&from, &to)
-                .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
-            if log {
-                let rel = from.strip_prefix(src).unwrap_or(&from);
-                println!("  {label}/{}", rel.display());
-            }
-        } else if from.is_symlink() {
-            let target =
-                fs::read_link(&from).map_err(|e| format!("readlink {}: {e}", from.display()))?;
-            if to.exists() {
-                let _ = fs::remove_file(&to);
-            }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, &to)
-                .map_err(|e| format!("symlink {} -> {}: {e}", to.display(), target.display()))?;
-            if log {
-                let rel = from.strip_prefix(src).unwrap_or(&from);
-                println!("  {label}/{} -> {}", rel.display(), target.display());
-            }
-        }
-    }
-    Ok(())
-}
-
-// --- Extension bundle ID rewriting -----------------------------------------
-
-fn is_binary_plist(path: &Path) -> bool {
-    let mut f = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut magic = [0u8; 6];
-    matches!(f.read_exact(&mut magic), Ok(())) && &magic == b"bplist"
-}
-
-fn write_plist_preserve(path: &Path, value: &plist::Value, binary: bool) -> Result<(), String> {
-    if binary {
-        value
-            .to_file_binary(path)
-            .map_err(|e| format!("write {}: {e}", path.display()))
-    } else {
-        value
-            .to_file_xml(path)
-            .map_err(|e| format!("write {}: {e}", path.display()))
-    }
-}
-
-fn replace_bundle_prefix(value: &str, old: &str, new: &str) -> Option<String> {
-    if old.is_empty() {
-        if value == new || value.starts_with(&format!("{new}.")) {
-            return Some(value.to_string());
-        }
-        return None;
-    }
-    if value == old {
-        return Some(new.to_string());
-    }
-    if let Some(rest) = value.strip_prefix(old) {
-        if rest.starts_with('.') {
-            return Some(format!("{new}{rest}"));
-        }
-    }
-    if value == new || value.starts_with(&format!("{new}.")) {
-        return Some(value.to_string());
-    }
-    None
-}
-
-fn derive_extension_bundle_id(ext_id: &str, old_parent: &str, new_parent: &str) -> String {
-    if let Some(mut replaced) = replace_bundle_prefix(ext_id, old_parent, new_parent) {
-        let prefix = format!("{new_parent}.");
-        if replaced.starts_with(&prefix) {
-            return replaced;
-        }
-        if replaced == new_parent {
-            replaced.push_str(".Extension");
-            return replaced;
-        }
-    }
-    let suffix = ext_id
-        .rsplit('.')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Extension");
-    format!("{new_parent}.{suffix}")
-}
-
-fn rename_bundle_refs(value: &mut plist::Value, old_id: &str, new_id: &str, changed: &mut bool) {
-    match value {
-        plist::Value::Dictionary(dict) => {
-            for (key, val) in dict.iter_mut() {
-                let lower = key.to_ascii_lowercase();
-                if lower.contains("bundleidentifier") && key != "CFBundleIdentifier" {
-                    if let Some(s) = val.as_string() {
-                        if let Some(new_s) = replace_bundle_prefix(s, old_id, new_id) {
-                            if new_s != s {
-                                *val = plist::Value::String(new_s);
-                                *changed = true;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                rename_bundle_refs(val, old_id, new_id, changed);
-            }
-        }
-        plist::Value::Array(items) => {
-            for item in items {
-                rename_bundle_refs(item, old_id, new_id, changed);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_extension_plists(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
-        .map_err(|e| format!("read {}: {e}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("read {}: {e}", dir.display()))?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let ft = entry
-            .file_type()
-            .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
-        if !ft.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if matches!(name.as_str(), "Frameworks" | "_CodeSignature" | "SC_Info") {
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".bundle")
-            || lower.ends_with(".framework")
-            || lower.ends_with(".xcassets")
-            || lower.ends_with(".storyboardc")
-            || lower.ends_with(".nib")
-            || lower.ends_with(".momd")
-            || lower.ends_with(".lproj")
-        {
-            continue;
-        }
-        let path = entry.path();
-        if lower.ends_with(".appex") || lower.ends_with(".app") || lower.ends_with(".extension") {
-            let info = path.join("Info.plist");
-            if info.is_file() {
-                out.push(info);
-            }
-        }
-        collect_extension_plists(&path, out)?;
-    }
-    Ok(())
-}
-
-fn rewrite_extension_bundles(app: &Path, old_id: &str, new_id: &str) -> Result<(), String> {
-    let mut plists = Vec::new();
-    collect_extension_plists(app, &mut plists)?;
-    plists.sort();
-    let mut count = 0usize;
-    for info_path in plists {
-        let mut value = plist::Value::from_file(&info_path)
-            .map_err(|e| format!("read {}: {e}", info_path.display()))?;
-        let binary = is_binary_plist(&info_path);
-        let rel = info_path.strip_prefix(app).unwrap_or(&info_path);
-        let mut changed = false;
-        {
-            let Some(dict) = value.as_dictionary_mut() else {
-                continue;
-            };
-            if let Some(old_ext) = dict
-                .get("CFBundleIdentifier")
-                .and_then(|v| v.as_string())
-                .map(str::to_string)
-            {
-                let new_ext = derive_extension_bundle_id(&old_ext, old_id, new_id);
-                if new_ext != old_ext {
-                    dict.insert(
-                        "CFBundleIdentifier".to_string(),
-                        plist::Value::String(new_ext.clone()),
-                    );
-                    println!(
-                        "  {}: CFBundleIdentifier {old_ext} -> {new_ext}",
-                        rel.display()
-                    );
-                    changed = true;
-                }
-            }
-        }
-        rename_bundle_refs(&mut value, old_id, new_id, &mut changed);
-        if changed {
-            write_plist_preserve(&info_path, &value, binary)?;
-            count += 1;
-        }
-    }
-    if count > 0 {
-        println!("rewrote {count} nested extension bundle id(s) for parent {new_id}");
-    }
-    Ok(())
-}
-
-// --- Hooking-library dependency rewriting (all -> embedded ElleKit) --------
 
 fn should_rewrite_dependency(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -783,118 +799,6 @@ fn rewrite_dep_slice(
     Ok(())
 }
 
-fn rewrite_framework_dependencies(dir: &Path) -> Result<(), String> {
-    let mut files = Vec::new();
-    collect_files(dir, &mut files)?;
-    files.sort();
-    for path in files {
-        let mut data = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let slices = macho_slice_ranges(&data);
-        if slices.is_empty() {
-            continue;
-        }
-        let mut changed = Vec::new();
-        for (base, size) in slices {
-            rewrite_dep_slice(&mut data, base, size, &mut changed)?;
-        }
-        if !changed.is_empty() {
-            fs::write(&path, &data).map_err(|e| format!("write {}: {e}", path.display()))?;
-            let rel = path.strip_prefix(dir).unwrap_or(&path);
-            for (old, new) in changed {
-                println!("  Frameworks/{}: dependency {old} -> {new}", rel.display());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn extract_ipa(ipa: &Path, root: &Path) -> Result<(), String> {
-    let file = File::open(ipa).map_err(|e| format!("open {}: {e}", ipa.display()))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("{e}"))?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("{e}"))?;
-        let Some(rel) = entry.enclosed_name() else {
-            continue;
-        };
-        let out_path = root.join(&rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path)
-                .map_err(|e| format!("mkdir {}: {e}", out_path.display()))?;
-            continue;
-        }
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-        let mut out =
-            File::create(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?;
-        io::copy(&mut entry, &mut out)
-            .map_err(|e| format!("extract {}: {e}", out_path.display()))?;
-        #[cfg(unix)]
-        if let Some(mode) = entry.unix_mode() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
-        }
-    }
-    Ok(())
-}
-
-fn zip_payload(root: &Path, out: &Path, exe: &Path) -> Result<(), String> {
-    let payload = root.join("Payload");
-    let mut files: Vec<PathBuf> = Vec::new();
-    collect_files(&payload, &mut files)?;
-    files.sort();
-
-    let exe_rel = exe.strip_prefix(root).unwrap_or(exe).to_path_buf();
-    let file = File::create(out).map_err(|e| format!("create {}: {e}", out.display()))?;
-    let mut writer = zip::ZipWriter::new(file);
-
-    for path in files {
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        let rel_name = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let is_exe = rel == exe_rel || ext == "dylib" || ext.is_empty();
-        let mode = if is_exe { 0o755 } else { 0o644 };
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .unix_permissions(mode);
-        writer
-            .start_file(&rel_name, options)
-            .map_err(|e| format!("zip {rel_name}: {e}"))?;
-        let mut f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        writer
-            .write_all(&buf)
-            .map_err(|e| format!("write {rel_name}: {e}"))?;
-    }
-    writer.finish().map_err(|e| format!("finish zip: {e}"))?;
-    Ok(())
-}
-
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| format!("{e}"))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out)?;
-        } else if path.is_file() {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
-// --- Mach-O load-command injection -----------------------------------------
-
-fn align8(n: usize) -> usize {
-    (n + 7) & !7
-}
-
 fn make_load_dylib(path: &str) -> Vec<u8> {
     let raw = path.as_bytes();
     let cmdsize = align8(24 + raw.len() + 1);
@@ -919,12 +823,230 @@ fn make_rpath(path: &str) -> Vec<u8> {
     buf
 }
 
-fn patch_macho(
-    path: &Path,
+/// Walk an extension bundle directory into in-memory zip entries under
+/// `prefix`. Matches the previous extract-then-rewrite flow: any
+/// Info.plist directly inside the extension root or a nested .appex/.app/
+/// .extension directory has its bundle id rewritten when `new_parent_id`
+/// is given; symlinks are copied by following the target (like fs::copy).
+fn collect_extension_entries(
+    ext: &Path,
+    prefix: &str,
+    new_parent_id: Option<&str>,
+    old_parent_id: &str,
+    out: &mut Vec<NewEntry>,
+) -> Result<(), String> {
+    fn walk(
+        dir: &Path,
+        dir_name: &str,
+        rel: &str,
+        prefix: &str,
+        new_parent_id: Option<&str>,
+        old_parent_id: &str,
+        out: &mut Vec<NewEntry>,
+        rewrote: &mut usize,
+    ) -> Result<(), String> {
+        let lower_dir = dir_name.to_ascii_lowercase();
+        let is_ext_container = lower_dir.ends_with(".appex")
+            || lower_dir.ends_with(".app")
+            || lower_dir.ends_with(".extension");
+        // Directories whose own Info.plist should be rewritten.
+        let mut skip_info_plist = false;
+        if is_ext_container && new_parent_id.is_some() {
+            let info = dir.join("Info.plist");
+            if info.is_file() {
+                if rewrite_ext_plist_entry(&info, prefix, &format!("{rel}Info.plist"), new_parent_id.unwrap(), old_parent_id, out)? {
+                    *rewrote += 1;
+                }
+                skip_info_plist = true;
+            }
+        }
+        let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
+            .map_err(|e| format!("read {}: {e}", dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read {}: {e}", dir.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if skip_info_plist && name == "Info.plist" {
+                continue;
+            }
+            let child_rel = format!("{rel}{name}");
+            let full = dir.join(&name);
+            let raw_symlink = fs::symlink_metadata(&full)
+                .map_err(|e| format!("stat {}: {e}", full.display()))?
+                .file_type()
+                .is_symlink();
+            if raw_symlink {
+                // Match the previous fs::copy behavior: store the target's
+                // content as a regular file.
+                let data = fs::read(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
+                out.push(NewEntry {
+                    name: format!("{prefix}{child_rel}"),
+                    data,
+                    mode: entry_mode(&child_rel, false),
+                });
+            } else if full.is_dir() {
+                walk(&full, &name, &format!("{child_rel}/"), prefix, new_parent_id, old_parent_id, out, rewrote)?;
+            } else if full.is_file() {
+                let data = fs::read(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
+                out.push(NewEntry {
+                    name: format!("{prefix}{child_rel}"),
+                    data,
+                    mode: entry_mode(&child_rel, false),
+                });
+            }
+        }
+        Ok(())
+    }
+    let ext_name = ext
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid extension path {}", ext.display()))?;
+    let mut rewrote = 0usize;
+    walk(ext, ext_name, "", prefix, new_parent_id, old_parent_id, out, &mut rewrote)?;
+    if rewrote > 0 {
+        println!("rewrote {rewrote} nested extension bundle id(s) for parent {:?}", new_parent_id.unwrap_or(""));
+    }
+    Ok(())
+}
+
+/// Parse an extension Info.plist from disk, rewrite its CFBundleIdentifier
+/// (and nested references), and push the serialized plist as a new entry.
+fn rewrite_ext_plist_entry(
+    info_path: &Path,
+    prefix: &str,
+    rel: &str,
+    new_parent_id: &str,
+    old_parent_id: &str,
+    out: &mut Vec<NewEntry>,
+) -> Result<bool, String> {
+    let bytes = fs::read(info_path).map_err(|e| format!("read {}: {e}", info_path.display()))?;
+    let binary = bytes.starts_with(b"bplist");
+    let mut value = plist::Value::from_reader(Cursor::new(&bytes))
+        .map_err(|e| format!("parse {}: {e}", info_path.display()))?;
+    let mut changed = false;
+    {
+        let Some(dict) = value.as_dictionary_mut() else {
+            return Ok(false);
+        };
+        if let Some(old_ext) = dict
+            .get("CFBundleIdentifier")
+            .and_then(|v| v.as_string())
+            .map(str::to_string)
+        {
+            let new_ext = derive_extension_bundle_id(&old_ext, old_parent_id, new_parent_id);
+            if new_ext != old_ext {
+                dict.insert(
+                    "CFBundleIdentifier".to_string(),
+                    plist::Value::String(new_ext.clone()),
+                );
+                println!("  {rel}: CFBundleIdentifier {old_ext} -> {new_ext}");
+                changed = true;
+            }
+        }
+    }
+    rename_bundle_refs(&mut value, old_parent_id, new_parent_id, &mut changed);
+    if !changed {
+        // Unchanged: keep the original bytes untouched.
+        out.push(NewEntry {
+            name: format!("{prefix}{rel}"),
+            data: bytes,
+            mode: 0o644,
+        });
+        return Ok(false);
+    }
+    let data = serialize_plist(&value, binary)?;
+    out.push(NewEntry {
+        name: format!("{prefix}{rel}"),
+        data,
+        mode: 0o644,
+    });
+    Ok(true)
+}
+
+fn replace_bundle_prefix(value: &str, old: &str, new: &str) -> Option<String> {
+    if old.is_empty() {
+        if value == new || value.starts_with(&format!("{new}.")) {
+            return Some(value.to_string());
+        }
+        return None;
+    }
+    if value == old {
+        return Some(new.to_string());
+    }
+    if let Some(rest) = value.strip_prefix(old) {
+        if rest.starts_with('.') {
+            return Some(format!("{new}{rest}"));
+        }
+    }
+    if value == new || value.starts_with(&format!("{new}.")) {
+        return Some(value.to_string());
+    }
+    None
+}
+
+fn derive_extension_bundle_id(ext_id: &str, old_parent: &str, new_parent: &str) -> String {
+    if let Some(mut replaced) = replace_bundle_prefix(ext_id, old_parent, new_parent) {
+        let prefix = format!("{new_parent}.");
+        if replaced.starts_with(&prefix) {
+            return replaced;
+        }
+        if replaced == new_parent {
+            replaced.push_str(".Extension");
+            return replaced;
+        }
+    }
+    let suffix = ext_id
+        .rsplit('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Extension");
+    format!("{new_parent}.{suffix}")
+}
+
+fn rename_bundle_refs(value: &mut plist::Value, old_id: &str, new_id: &str, changed: &mut bool) {
+    match value {
+        plist::Value::Dictionary(dict) => {
+            for (key, val) in dict.iter_mut() {
+                let lower = key.to_ascii_lowercase();
+                if lower.contains("bundleidentifier") && key != "CFBundleIdentifier" {
+                    if let Some(s) = val.as_string() {
+                        if let Some(new_s) = replace_bundle_prefix(s, old_id, new_id) {
+                            if new_s != s {
+                                *val = plist::Value::String(new_s);
+                                *changed = true;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                rename_bundle_refs(val, old_id, new_id, changed);
+            }
+        }
+        plist::Value::Array(items) => {
+            for item in items {
+                rename_bundle_refs(item, old_id, new_id, changed);
+            }
+        }
+        _ => {}
+    }
+}
+
+
+/// Patch one thin slice in place with read_at/write_at, touching only the
+/// header, load commands and the zeroed slack region between the end of the
+/// load commands and the first section.
+fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// In-memory Mach-O load-command injection (used for zip entries, which
+/// have no file handle). Thin and fat aware.
+fn patch_macho_mem(
+    data: &mut Vec<u8>,
     load_paths: &[String],
     rpaths: &[String],
 ) -> Result<(usize, usize), String> {
-    let mut data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut slices = 0usize;
     let mut added_rpaths = 0usize;
 
@@ -948,19 +1070,17 @@ fn patch_macho(
                 data[entry + 11],
             ]) as usize;
             if cputype == CPU_TYPE_ARM64 {
-                added_rpaths += patch_slice(&mut data, off, load_paths, rpaths)?;
+                added_rpaths += patch_slice_mem(data, off, load_paths, rpaths)?;
                 slices += 1;
             }
         }
     } else {
-        (slices, added_rpaths) = (1, patch_slice(&mut data, 0, load_paths, rpaths)?);
+        (slices, added_rpaths) = (1, patch_slice_mem(data, 0, load_paths, rpaths)?);
     }
-
-    fs::write(path, &data).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok((slices, added_rpaths))
 }
 
-fn patch_slice(
+fn patch_slice_mem(
     data: &mut [u8],
     base: usize,
     load_paths: &[String],
@@ -987,6 +1107,9 @@ fn patch_slice(
     for _ in 0..ncmds {
         let cmd = rd_u32(data, pos)?;
         let cmdsize = rd_u32(data, pos + 4)? as usize;
+        if cmdsize < 8 || pos + cmdsize > base + 32 + sizeofcmds {
+            return Err("corrupt load command".to_string());
+        }
         if cmd == LC_RPATH {
             let path_off = rd_u32(data, pos + 8)? as usize;
             if path_off < cmdsize {
@@ -1012,9 +1135,6 @@ fn patch_slice(
                     });
                 }
             }
-        }
-        if cmdsize == 0 {
-            break;
         }
         pos += cmdsize;
     }
@@ -1059,9 +1179,11 @@ fn patch_slice(
     Ok(added_rpaths)
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use flate2::write::GzEncoder;
     use flate2::Compression;
 
@@ -1181,10 +1303,11 @@ mod tests {
         let dir = temp_dir("deb");
         let deb = dir.join("Tweak.deb");
         make_deb(&deb, &[("Tweak.dylib", b"tweak-bytes")]);
-        let stage = dir.join("stage");
-        fs::create_dir_all(&stage).unwrap();
-        extract_deb_tweaks(&deb, &stage, &dir.join("deb-tmp")).unwrap();
-        assert_eq!(fs::read(stage.join("Tweak.dylib")).unwrap(), b"tweak-bytes");
+        let mut entries = Vec::new();
+        extract_deb_tweaks(&deb, "Payload/App.app/Frameworks/", &mut entries).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Payload/App.app/Frameworks/Tweak.dylib");
+        assert_eq!(entries[0].data, b"tweak-bytes");
         let _ = fs::remove_dir_all(dir);
     }
 

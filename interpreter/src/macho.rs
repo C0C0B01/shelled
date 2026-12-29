@@ -320,9 +320,7 @@ pub fn load_dylib(interp: &mut Interpreter, path_name: &str, raw_data: &[u8]) ->
         let tail_start = dst + slice.len();
         let tail_end = slide + (seg.vmaddr + seg.vmsize) as usize;
         if tail_end > tail_start && tail_end <= crate::memory::MEM_SIZE {
-            for b in interp.mem.bytes_mut()[tail_start..tail_end].iter_mut() {
-                *b = 0;
-            }
+            interp.mem.bytes_mut()[tail_start..tail_end].fill(0);
         }
     }
 
@@ -414,6 +412,12 @@ pub fn load_dylib(interp: &mut Interpreter, path_name: &str, raw_data: &[u8]) ->
         // Mach-O underscore prefix so C names beginning with '_' (such as
         // __NSConcreteStackBlock -> _NSConcreteStackBlock) are looked up
         // correctly; try a couple of spellings for robustness.
+        // Process-global dlsym results are cached across images: repeated
+        // loads of the same imports skip the FFI dlsym round-trips entirely.
+        if let Some(&addr) = interp.global_resolve_cache.get(name) {
+            resolve_cache.insert(name.to_string(), addr);
+            return Ok(addr);
+        }
         let stripped = raw_name.strip_prefix('_').unwrap_or(raw_name);
         let mut tried: [&str; 3] = [""; 3];
         let mut ntried = 0usize;
@@ -427,6 +431,7 @@ pub fn load_dylib(interp: &mut Interpreter, path_name: &str, raw_data: &[u8]) ->
             if let Some(addr) = interp.invoke_internal_host("shelled_internal_host_dlsym", &[cstr]) {
                 if addr != 0 {
                     interp.bridge.register(name, BridgeKind::NativeAddr(addr));
+                    interp.global_resolve_cache.insert(name.to_string(), addr);
                     resolve_cache.insert(name.to_string(), addr);
                     return Ok(addr);
                 }
@@ -977,6 +982,16 @@ where
         imports.push(ChainedImport { name, weak, addend });
     }
 
+    // Resolve every import exactly once before walking the pointer chains:
+    // large arm64 images can hold 10^4-10^5 chained slots sharing a handful
+    // of imports, so per-slot resolution (hash lookups + possible host
+    // dlsym round-trips) dominates the fixup pass otherwise.
+    let mut resolved_imports: Vec<u64> = Vec::with_capacity(imports.len());
+    for imp in &imports {
+        let addr = resolve(interp, &imp.name, imp.weak)?;
+        resolved_imports.push(addr.wrapping_add(imp.addend as u64));
+    }
+
     let starts_base = base + starts_off;
     let seg_count = rd_u32(data, starts_base)? as usize;
     if starts_base + 4 + seg_count * 4 > data.len() {
@@ -1001,9 +1016,26 @@ where
         for page_idx in 0..page_count {
             let ps = rd_u16(data, page_array + page_idx * 2)?;
             if ps == 0xFFFF { continue; }
-            let mut chain_offsets: Vec<usize> = Vec::new();
+            // Collect chain starts into a stack buffer; multi-start lists
+            // longer than the buffer fall back to a heap Vec (rare).
+            let mut starts_buf = [0usize; 128];
+            let mut starts_len = 0usize;
+            let mut starts_vec: Option<Vec<usize>> = None;
+            macro_rules! push_start {
+                ($v:expr) => {{
+                    if let Some(vec) = &mut starts_vec {
+                        vec.push($v);
+                    } else if starts_len < starts_buf.len() {
+                        starts_buf[starts_len] = $v;
+                        starts_len += 1;
+                    } else {
+                        starts_vec = Some(starts_buf[..starts_len].to_vec());
+                        starts_vec.as_mut().unwrap().push($v);
+                    }
+                }};
+            }
             if ps & 0x8000 == 0 {
-                chain_offsets.push(ps as usize);
+                push_start!(ps as usize);
             } else {
                 let multi_idx = (ps & 0x7FFF) as usize;
                 let ov = page_array + page_count * 2 + multi_idx * 2;
@@ -1011,12 +1043,17 @@ where
                 loop {
                     if ov + k * 2 + 2 > data.len() || k > 4096 { break; }
                     let v = rd_u16(data, ov + k * 2)?;
-                    chain_offsets.push((v & 0x7FFF) as usize);
+                    push_start!((v & 0x7FFF) as usize);
                     k += 1;
                     if v & 0x8000 != 0 { break; }
                 }
             }
-            for start in chain_offsets {
+            let starts_slice: &[usize] = if let Some(vec) = &starts_vec {
+                vec.as_slice()
+            } else {
+                &starts_buf[..starts_len]
+            };
+            for &start in starts_slice {
                 let mut slot_off = segment_offset
                     .wrapping_add(page_idx.wrapping_mul(page_size))
                     .wrapping_add(start);
@@ -1028,27 +1065,29 @@ where
                     if guest_slot + 8 > crate::memory::MEM_SIZE {
                         return Err("chained fixup slot outside guest memory".to_string());
                     }
-                    let raw = interp.mem.read_u64(guest_slot)?;
+                    // One bounds check, then raw unaligned access (guard
+                    // band covers the 8-byte read/write). guest_slot is a
+                    // guest offset (slide is an offset).
+                    let p = unsafe { interp.mem.raw_mut_ptr().add(guest_slot) };
+                    let raw = unsafe { u64::from_le(std::ptr::read_unaligned(p as *const u64)) };
                     let next = ((raw >> 51) & 0xFFF) as usize;
                     let is_bind = (raw >> 63) != 0;
                     if is_bind {
                         let ordinal = (raw & 0xFF_FFFF) as usize;
                         let addend8 = ((raw >> 24) & 0xFF) as i64;
-                        let imp = imports.get(ordinal)
+                        let base_val = resolved_imports.get(ordinal)
+                            .copied()
                             .ok_or_else(|| format!("chained import ordinal {ordinal} out of range"))?;
-                        let resolved = resolve(interp, &imp.name, imp.weak)?;
-                        let value = resolved
-                            .wrapping_add(imp.addend as u64)
-                            .wrapping_add(addend8 as u64);
-                        interp.mem.write_u64(guest_slot, value)?;
+                        let value = base_val.wrapping_add(addend8 as u64);
+                        unsafe { std::ptr::write_unaligned(p as *mut u64, value.to_le()) };
                     } else {
                         let target = (raw & 0x0000_000F_FFFF_FFFF) as usize;
                         let high8 = ((raw >> 36) & 0xFF) as u64;
-                        let mut value = to_guest(slide + target);
+                        let mut value = interp.mem.addr(slide + target);
                         if high8 != 0 {
                             value = (value & 0x00FF_FFFF_FFFF_FFFF) | (high8 << 56);
                         }
-                        interp.mem.write_u64(guest_slot, value)?;
+                        unsafe { std::ptr::write_unaligned(p as *mut u64, value.to_le()) };
                     }
                     if next == 0 { break; }
                     slot_off = slot_off.wrapping_add(next * 4);
