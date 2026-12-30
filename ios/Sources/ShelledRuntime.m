@@ -193,7 +193,7 @@ static void shelled_runtime_init(void) {
                                                                    handler:nil]];
                             UIViewController *top = ShelledTopViewController();
                             if (top) [top presentViewController:done animated:YES completion:nil];
-                        }]);
+                        });
                     });
                 }]];
                 [alert addAction:[UIAlertAction actionWithTitle:@"Keep disabled"
