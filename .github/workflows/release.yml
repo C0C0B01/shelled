@@ -47,7 +47,8 @@ jobs:
           else
             short_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-7)
             version="${cargo_version}-dev.${GITHUB_RUN_NUMBER}+${short_sha}"
-            tag="nightly"
+
+            tag="nightly-${GITHUB_RUN_NUMBER}-${short_sha}"
             prerelease=true
           fi
 
