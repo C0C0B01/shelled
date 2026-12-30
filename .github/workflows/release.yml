@@ -5,6 +5,12 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      stable:
+        description: 'Release as stable'
+        type: boolean
+        default: false
+        required: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -28,6 +34,8 @@ jobs:
       - name: Resolve version and validate tag
         id: meta
         shell: bash
+        env:
+          RELEASE_STABLE: ${{ inputs.stable }}
         run: |
           set -euo pipefail
           cargo_version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' interpreter/Cargo.toml | head -n1)
@@ -43,6 +51,10 @@ jobs:
             fi
             version="$cargo_version"
             tag="$GITHUB_REF_NAME"
+            prerelease=false
+          elif [ "${RELEASE_STABLE:-false}" = "true" ]; then
+            version="$cargo_version"
+            tag="v$cargo_version"
             prerelease=false
           else
             short_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-7)
