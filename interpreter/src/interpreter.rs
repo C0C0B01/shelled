@@ -259,7 +259,7 @@ fn is_fp_simd_word(i: u32) -> bool {
     i & 0x3F00_0000 == 0x3D00_0000
         || (((i >> 27) & 0x7) == 0b101 && ((i >> 26) & 1) == 1 && ((i >> 25) & 1) == 0)
         || i & 0x9FF8_0400 == 0x0F00_0400
-        || i & 0xFFA0_FC00 == 0x1E20_1000
+        || i & 0xFFA0_1FE0 == 0x1E20_1000
         || i & 0xFFA0_7C00 == 0x1E20_4000
         || i & 0xFF20_0C00 == 0x1E20_0800
         || (i >> 24) == 0x1F
@@ -678,7 +678,7 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
         }
         return (DecodedOp::Raw(i), false);
     }
-    if i & 0xFFA0_FC00 == 0x1E20_1000 {
+    if i & 0xFFA0_1FE0 == 0x1E20_1000 {
         return (DecodedOp::FpFmovImm {
             rd: (i & 0x1F) as u8,
             imm8: ((i >> 13) & 0xFF) as u8,
@@ -6302,7 +6302,7 @@ impl Interpreter {
         }
 
         // FMOV (immediate): expand imm8 to IEEE 754 single/double.
-        if i & 0xFFA0_FC00 == 0x1E20_1000 {
+        if i & 0xFFA0_1FE0 == 0x1E20_1000 {
             let is_double = (i >> 22) & 1 != 0;
             let rd = (i & 0x1F) as usize;
             let imm8 = ((i >> 13) & 0xFF) as u8;

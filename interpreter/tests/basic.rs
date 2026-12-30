@@ -665,3 +665,26 @@ fn vector_new_families_match_fallback_path() {
         let _ = (a, b, w);
     }
 }
+
+#[test]
+fn fmov_immediate_variants() {
+    // fmov d0,#18; fmov x0,d0; ret -- encodings whose imm8 low bits previously
+    // failed the immediate-form predicate (0xFFA0_FC00 mask).
+    let cases: &[(u32, u32, u64)] = &[
+        (0x1E66_5000, 0x9E66_0000, 18.0f64.to_bits()), // fmov d0,#18; fmov x0,d0
+        (0x1E65_9000, 0x9E66_0000, 14.0f64.to_bits()), // fmov d0,#14
+        (0x1E6E_1000, 0x9E66_0000, 1.0f64.to_bits()),  // fmov d0,#1
+        (0x1E6E_101F, 0x9E66_03E0, 1.0f64.to_bits()),  // fmov d31,#1; fmov x0,d31
+    ];
+    for &(fmov, extract, expected) in cases {
+        let mut it = Interpreter::new();
+        place(&mut it, 0x1000, &[fmov, extract, RET]);
+        let got = it.call_function(to_guest(0x1000), &[]).unwrap();
+        assert_eq!(got, expected, "fmov {fmov:#010x}");
+    }
+    // Single precision: fmov s0,#18; fmov w0,s0; ret
+    let mut it = Interpreter::new();
+    place(&mut it, 0x1000, &[0x1E26_5000, 0x1E26_0000, RET]);
+    let got = it.call_function(to_guest(0x1000), &[]).unwrap() as u32;
+    assert_eq!(got, 18.0f32.to_bits());
+}
