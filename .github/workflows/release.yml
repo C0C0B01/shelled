@@ -59,8 +59,6 @@ jobs:
   build-runtime-macos:
     name: Build runtime (macOS)
     needs: meta
-    # Intel runner: GitHub's arm64 macOS runners are capacity constrained, and this job was
-    # repeatedly "not acquired by a hosted runner". The build step below works on either architecture.
     runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
@@ -97,7 +95,7 @@ jobs:
           ls -lh runtime-dist
 
       - name: Upload runtime dylibs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: runtime-dylibs
           path: runtime-dist/*
@@ -124,7 +122,7 @@ jobs:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Download runtime dylibs from macOS runtime job
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: runtime-dylibs
           path: shelled-assets
@@ -151,7 +149,7 @@ jobs:
           lipo -archs dist/shelled-macos
 
       - name: Upload macOS assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-assets
           path: dist/*
@@ -176,7 +174,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Download runtime assets from macOS job
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: runtime-dylibs
           path: shelled-assets
@@ -192,7 +190,7 @@ jobs:
           cp interpreter/target/release/shelled dist/shelled-linux
 
       - name: Upload Linux assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-assets
           path: dist/*
@@ -206,7 +204,7 @@ jobs:
       contents: write
     steps:
       - name: Download assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: '*-assets'
           path: dist
