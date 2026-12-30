@@ -942,42 +942,80 @@ static inline void slot_write(void *interp, uint64_t addr, uint64_t val) {
 #define SHELLED_BLOCK_FIELD_IS_WEAK   16
 #define SHELLED_BLOCK_BYREF_NEEDS_FREE (1u << 24)
 #define SHELLED_BLOCK_BYREF_HAS_COPY_DISPOSE (1u << 25)
+#define SHELLED_BLOCK_BYREF_LAYOUT_MASK (0xfu << 28)
+#define SHELLED_BLOCK_BYREF_LAYOUT_EXTENDED (1u << 28)
+#define SHELLED_BLOCK_REFCOUNT_MASK 0xfffeu
 
 // Copy a guest __block-byref struct to durable guest heap storage. Guest
 // code stores these structs on its own stack and expects block copies to
 // promote them; the host cannot memcpy guest addresses directly, so the
 // copy goes through guest memory helpers.
+//
+// Mirrors libclosure's _Block_byref_copy: a byref is on the stack iff its
+// forwarding target's refcount bits are zero. Promotion installs a heap
+// copy with logical refcount 2 (stored as 4: one for the stack original,
+// one for the block), points the stack struct's forwarding field at it, and
+// returns the heap copy. Already-heap byrefs just gain a reference.
 static uint64_t shelled_byref_copy(void *interp, uint64_t src) {
     if (!is_guest_addr(src)) return src;
-    uint64_t about = guest_read_u64(interp, src + 16);
-    uint32_t flags = (uint32_t)about;
-    uint32_t size = (uint32_t)(about >> 32);
-    if (flags & SHELLED_BLOCK_BYREF_NEEDS_FREE) return src;
     uint64_t forwarding = guest_read_u64(interp, src + 8);
-    if (forwarding && forwarding != src && is_guest_addr(forwarding)) {
-        uint64_t fq = guest_read_u64(interp, forwarding + 16);
-        if ((uint32_t)fq & SHELLED_BLOCK_BYREF_NEEDS_FREE) return forwarding;
+    if (!forwarding || !is_guest_addr(forwarding)) return src;
+
+    uint64_t fwd_about = guest_read_u64(interp, forwarding + 16);
+    uint32_t fwd_flags = (uint32_t)fwd_about;
+    uint32_t refcount = fwd_flags & SHELLED_BLOCK_REFCOUNT_MASK;
+    if (refcount != 0) {
+        // Already on the heap: take a reference when owned, latching at the
+        // mask value like libclosure's latching_incr_int.
+        if ((fwd_flags & SHELLED_BLOCK_BYREF_NEEDS_FREE) &&
+            refcount != SHELLED_BLOCK_REFCOUNT_MASK) {
+            uint64_t updated =
+                (fwd_about & ~0xffffffffull) | (uint64_t)(fwd_flags + 2);
+            guest_write_u64(interp, forwarding + 16, updated);
+        }
+        return forwarding;
     }
-    if (size < 24 || size > (1u << 20)) return src;
-    uint64_t copy = shelled_guest_alloc(interp, size, 16);
-    if (!copy) return src;
+
+    // Stack byref: promote to the guest heap.
+    uint64_t src_about = guest_read_u64(interp, src + 16);
+    uint32_t src_flags = (uint32_t)src_about;
+    uint32_t size = (uint32_t)(src_about >> 32);
+    uint32_t needed = 24;
+    if (src_flags & SHELLED_BLOCK_BYREF_HAS_COPY_DISPOSE) {
+        needed += 16;
+        if ((src_flags & SHELLED_BLOCK_BYREF_LAYOUT_MASK) ==
+            SHELLED_BLOCK_BYREF_LAYOUT_EXTENDED)
+            needed += 8;
+    }
+    if (size < needed || size > (1u << 20)) return src;
     uint8_t *buf = (uint8_t *)malloc(size);
     if (!buf) return src;
     if (guest_mem_read(interp, src, buf, size) != 0) {
         free(buf);
         return src;
     }
+    uint64_t copy = shelled_guest_alloc(interp, size, 16);
+    if (!copy) {
+        free(buf);
+        return src;
+    }
+    // Header: isa stays NULL, forwarding points at itself, flags gain
+    // NEEDS_FREE and an initial logical refcount of 2 (stored as 4).
+    memset(buf, 0, 8);
     memcpy(buf + 8, &copy, sizeof(copy));
-    uint32_t newflags = flags | SHELLED_BLOCK_BYREF_NEEDS_FREE;
+    uint32_t newflags = src_flags | SHELLED_BLOCK_BYREF_NEEDS_FREE | 4;
     memcpy(buf + 16, &newflags, sizeof(newflags));
+    memcpy(buf + 20, &size, sizeof(size));
     if (guest_mem_write(interp, copy, buf, size) != 0) {
         free(buf);
         return src;
     }
     free(buf);
+    // Point the stack original at the heap copy before running the keep
+    // helper, which resolves the capture through the forwarding pointer.
     guest_write_u64(interp, src + 8, copy);
-    if (flags & SHELLED_BLOCK_BYREF_HAS_COPY_DISPOSE) {
-        uint64_t keep = guest_read_u64(interp, copy + 24);
+    if (src_flags & SHELLED_BLOCK_BYREF_HAS_COPY_DISPOSE) {
+        uint64_t keep = guest_read_u64(interp, src + 24);
         if (keep && is_guest_addr(keep)) {
             uint64_t args[9] __attribute__((aligned(16))) = {copy, src, 0, 0, 0, 0, 0, 0, 0};
             uint64_t out[12] __attribute__((aligned(16))) = {0};
@@ -1023,15 +1061,26 @@ static void shelled_block_dispose(void *interp, uint64_t obj, uint32_t flags) {
     uint32_t kind = flags & 0xf;
     if (kind == SHELLED_BLOCK_FIELD_IS_BYREF) {
         if (!is_guest_addr(obj)) return;
-        uint64_t about = guest_read_u64(interp, obj + 16);
+        // Mirrors _Block_byref_release: resolve the forwarding target, drop
+        // one reference, and only run the destroy helper when the count
+        // reaches zero. Stack byrefs (no NEEDS_FREE) are owned by the guest
+        // frame.
+        uint64_t byref = guest_read_u64(interp, obj + 8);
+        if (!byref || !is_guest_addr(byref)) byref = obj;
+        uint64_t about = guest_read_u64(interp, byref + 16);
         uint32_t bflags = (uint32_t)about;
-        // Only dispose heap-promoted byrefs. Original stack byrefs are owned
-        // by the guest frame and may merely forward to a promoted copy.
-        if (!(bflags & SHELLED_BLOCK_BYREF_NEEDS_FREE)) return;
+        uint32_t refcount = bflags & SHELLED_BLOCK_REFCOUNT_MASK;
+        if (!(bflags & SHELLED_BLOCK_BYREF_NEEDS_FREE) || refcount == 0 ||
+            refcount == SHELLED_BLOCK_REFCOUNT_MASK)
+            return;
+        uint32_t decremented = bflags - 2;
+        uint64_t updated = (about & ~0xffffffffull) | decremented;
+        guest_write_u64(interp, byref + 16, updated);
+        if ((decremented & SHELLED_BLOCK_REFCOUNT_MASK) != 0) return;
         if (bflags & SHELLED_BLOCK_BYREF_HAS_COPY_DISPOSE) {
-            uint64_t destroy = guest_read_u64(interp, obj + 32);
+            uint64_t destroy = guest_read_u64(interp, byref + 32);
             if (destroy && is_guest_addr(destroy)) {
-                uint64_t args[9] __attribute__((aligned(16))) = {obj, 0, 0, 0, 0, 0, 0, 0, 0};
+                uint64_t args[9] __attribute__((aligned(16))) = {byref, 0, 0, 0, 0, 0, 0, 0, 0};
                 uint64_t out[12] __attribute__((aligned(16))) = {0};
                 shelled_invoke_guest_args_fp(interp, destroy, args, 1, NULL, 0, out);
             }

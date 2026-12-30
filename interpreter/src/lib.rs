@@ -251,6 +251,25 @@ pub extern "C" fn shelled_register_orig(handle: *mut c_void, native_imp: u64) ->
     it.bridge.register_orig(native_imp)
 }
 
+/// Canonical cache key for loaded dylibs: the same file reachable through a
+/// symlinked prefix (/var/... vs /private/var/...) must map to one image, or
+/// the second load re-registers its ObjC classes into the host runtime and
+/// objc_allocateClassPair fails on the duplicates.
+fn dlopen_cache_key(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+/// `dlopen_by_path` stores 1-based image handles; convert to a 0-based index.
+fn cached_image_index(it: &Interpreter, key: &str) -> Option<usize> {
+    it.dlopen_by_path.get(key).map(|&handle| (handle - 1) as usize)
+}
+
+fn remember_image_index(it: &mut Interpreter, key: String, idx: usize) {
+    it.dlopen_by_path.insert(key, idx as u64 + 1);
+}
+
 /// `dlopen` semantics: load a dylib by path and run its constructors.
 /// This is the ONLY way images enter the interpreter at runtime —
 /// nothing is ever scanned for or auto-loaded. Repeated dlopen of the
@@ -259,9 +278,8 @@ pub extern "C" fn shelled_register_orig(handle: *mut c_void, native_imp: u64) ->
 /// `shelled_last_error` set.
 #[no_mangle]
 pub extern "C" fn shelled_dlopen(handle: *mut c_void, path: *const c_char, _flags: u64) -> u64 {
-    // Read the file and resolve the path string BEFORE taking the global
-    // interpreter lock so disk I/O does not block other guest executions
-    // on this thread (the lock is re-checked under the guard below).
+    // Resolve the cache key and read the file BEFORE taking the interpreter
+    // lock so filesystem I/O does not block other guest executions.
     let Some(path) = cstr_to_string(path) else {
         let _guard = InterpGuard::enter(handle);
         if let Some(it) = interp_mut(handle) {
@@ -269,6 +287,7 @@ pub extern "C" fn shelled_dlopen(handle: *mut c_void, path: *const c_char, _flag
         }
         return 0;
     };
+    let key = dlopen_cache_key(&path);
     let data = match std::fs::read(&path) {
         Ok(d) => d,
         Err(e) => {
@@ -281,8 +300,8 @@ pub extern "C" fn shelled_dlopen(handle: *mut c_void, path: *const c_char, _flag
     };
     let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return 0 };
-    if let Some(handle) = it.dlopen_by_path.get(&path) {
-        return *handle;
+    if let Some(idx) = cached_image_index(it, &key) {
+        return idx as u64 + 1;
     }
     let t0 = std::time::Instant::now();
     let image = match macho::load_dylib(it, &path, &data) {
@@ -314,9 +333,8 @@ pub extern "C" fn shelled_dlopen(handle: *mut c_void, path: *const c_char, _flag
         ctor_ms,
         t0.elapsed().as_secs_f64() * 1000.0
     ));
-    let handle = (idx as u64) + 1;
-    it.dlopen_by_path.insert(path, handle);
-    handle
+    remember_image_index(it, key, idx);
+    (idx as u64) + 1
 }
 
 /// `dlsym` semantics: resolve an exported symbol in a dlopen'ed image
@@ -362,7 +380,8 @@ pub extern "C" fn shelled_dlclose(handle: *mut c_void, _image_handle: u64) -> c_
 
 #[no_mangle]
 pub extern "C" fn shelled_load_dylib(handle: *mut c_void, path: *const c_char) -> c_int {
-    // Read the file before taking the interpreter lock (see shelled_dlopen).
+    // Resolve the cache key and read the file before taking the interpreter
+    // lock (see shelled_dlopen).
     let Some(path) = cstr_to_string(path) else {
         let _guard = InterpGuard::enter(handle);
         if let Some(it) = interp_mut(handle) {
@@ -370,6 +389,7 @@ pub extern "C" fn shelled_load_dylib(handle: *mut c_void, path: *const c_char) -
         }
         return -1;
     };
+    let key = dlopen_cache_key(&path);
     let data = match std::fs::read(&path) {
         Ok(d) => d,
         Err(e) => {
@@ -382,10 +402,15 @@ pub extern "C" fn shelled_load_dylib(handle: *mut c_void, path: *const c_char) -
     };
     let _guard = InterpGuard::enter(handle);
     let Some(it) = interp_mut(handle) else { return -1 };
+    // Same image via a symlinked path must not register its ObjC classes twice.
+    if let Some(idx) = cached_image_index(it, &key) {
+        return idx as c_int;
+    }
     match macho::load_dylib(it, &path, &data) {
         Ok(image) => {
             let idx = it.images.len();
             it.images.push(image);
+            remember_image_index(it, key, idx);
             idx as c_int
         }
         Err(e) => {

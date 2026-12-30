@@ -1547,15 +1547,36 @@ pub fn host_class_named(interp: &Interpreter, name: &str) -> Option<u64> {
 // ---- guest constant strings + blocks --------------------------------------
 
 const BLOCK_IS_NOESCAPE: u32 = 1 << 23;
-const BLOCK_IS_GLOBAL: u32 = 1 << 28;
 const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
+const BLOCK_IS_GLOBAL: u32 = 1 << 28;
 const BLOCK_HAS_SIGNATURE: u32 = 1 << 30;
+const BLOCK_HAS_EXTENDED_LAYOUT: u32 = 1 << 31;
+
+// Block_byref layout (Block_private.h), used when promoting `__block`
+// captures in block snapshots.
+const BLOCK_BYREF_NEEDS_FREE: u32 = 1 << 24;
+const BLOCK_BYREF_HAS_COPY_DISPOSE: u32 = 1 << 25;
+const BLOCK_BYREF_LAYOUT_MASK: u32 = 0xf << 28;
+const BLOCK_BYREF_LAYOUT_EXTENDED: u32 = 1 << 28;
+const BLOCK_REFCOUNT_MASK: u32 = 0xfffe;
+
+// Generic block helper kinds stored in bits 14..15 of the descriptor's
+// in-descriptor flags word.
+const BLOCK_GENERIC_HELPER_INLINE: u32 = 2;
+const BLOCK_GENERIC_HELPER_OUTOFLINE: u32 = 3;
+
+const BLOCK_HEADER_SIZE: usize = 32;
+const BYREF_FORWARDING_OFFSET: usize = 8;
+const BYREF_FLAGS_OFFSET: usize = 16;
+const BYREF_KEEP_OFFSET: usize = 24;
 
 struct GuestBlockInfo {
     invoke: u64,
     size: u64,
     copy: u64,
     is_global: bool,
+    flags: u32,
+    desc: u64,
 }
 
 fn guest_block_info(it: &Interpreter, addr: u64) -> Option<GuestBlockInfo> {
@@ -1619,7 +1640,7 @@ fn guest_block_info(it: &Interpreter, addr: u64) -> Option<GuestBlockInfo> {
     } else {
         flags & BLOCK_IS_GLOBAL != 0 && flags & BLOCK_IS_NOESCAPE == 0
     };
-    Some(GuestBlockInfo { invoke, size, copy, is_global })
+    Some(GuestBlockInfo { invoke, size, copy, is_global, flags, desc })
 }
 
 /// Cheap fingerprint of the first 32 bytes of a guest address (block header
@@ -1701,14 +1722,18 @@ pub fn translate_for_host(it: &mut Interpreter, addr: u64) -> u64 {
         return addr;
     };
     let size = info.size as usize;
-    // Blocks with a copy/dispose helper may capture __block byrefs that get
-    // promoted to durable heap copies when snapshotted. Reusing a cached
-    // snapshot at the same stack address would then point at the previous
-    // call's promoted byrefs instead of the caller's fresh stack byrefs, so
-    // always take a fresh snapshot for those. Blocks without a copy helper
-    // (e.g. NOESCAPE blocks) capture raw pointers/values, so byte-identical
-    // reuse is safe.
-    let cacheable = info.copy == 0;
+    // Blocks with a copy/dispose helper or generic-helper byref captures get
+    // captures promoted to durable heap copies when snapshotted. Reusing a
+    // cached snapshot at the same stack address would then point at the
+    // previous call's promoted byrefs instead of the caller's fresh stack
+    // byrefs, so always take a fresh snapshot for those. Copy-less blocks
+    // with only plain captures can reuse byte-identical snapshots safely.
+    let byref_offsets = if info.copy == 0 {
+        generic_byref_offsets(it, &info)
+    } else {
+        Vec::new()
+    };
+    let cacheable = info.copy == 0 && byref_offsets.is_empty();
     let slot = {
         let mut h = addr.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ info.invoke.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
@@ -1763,11 +1788,7 @@ pub fn translate_for_host(it: &mut Interpreter, addr: u64) -> u64 {
             }
         }
     }
-    // Run the guest block copy helper (if any) on the snapshot: it fixes up
-    // captured strong/weak ObjC references through the bridge callbacks.
-    if info.copy != 0 && to_offset(info.copy).is_some() {
-        let _ = it.invoke_guest_full(info.copy, &[snap, addr], &[]);
-    }
+    fixup_block_snapshot(it, snap, addr, &info, &byref_offsets);
     let make = it.invoke_internal_host("shelled_internal_objc_make_block", &[snap, info.invoke]);
     match make {
         Some(host) if host != 0 => {
@@ -1813,10 +1834,201 @@ pub fn snapshot_guest_block(it: &mut Interpreter, addr: u64) -> Option<(u64, u64
         let dst = it.mem.raw_mut_ptr().add(snap_off);
         std::ptr::copy_nonoverlapping(src, dst, size);
     }
+    let byref_offsets = if info.copy == 0 {
+        generic_byref_offsets(it, &info)
+    } else {
+        Vec::new()
+    };
+    fixup_block_snapshot(it, snap, addr, &info, &byref_offsets);
+    Some((snap, info.invoke))
+}
+
+/// Runs the capture fixups from `_Block_copy` on a freshly copied guest
+/// block snapshot: the custom copy helper when present, otherwise equivalent
+/// promotion of `__block` captures normally handled by generic helpers.
+fn fixup_block_snapshot(
+    it: &mut Interpreter,
+    snap: u64,
+    addr: u64,
+    info: &GuestBlockInfo,
+    byref_offsets: &[usize],
+) {
     if info.copy != 0 && to_offset(info.copy).is_some() {
         let _ = it.invoke_guest_full(info.copy, &[snap, addr], &[]);
+        return;
     }
-    Some((snap, info.invoke))
+    let size = info.size as usize;
+    for &off in byref_offsets {
+        if off + 8 <= size {
+            promote_byref_capture(it, snap + off as u64);
+        }
+    }
+}
+
+/// Promotes one `__block` byref capture slot in a snapshot, mirroring
+/// libclosure's `_Block_byref_copy` (bridge.m has the C-side equivalent,
+/// `shelled_byref_copy`).
+fn promote_byref_capture(it: &mut Interpreter, slot: u64) {
+    let Some(slot_off) = to_offset(slot) else { return };
+    let Ok(src) = it.mem.read_u64(slot_off) else { return };
+    let Some(src_off) = to_offset(src) else { return };
+    let Ok(forwarding) = it.mem.read_u64(src_off + BYREF_FORWARDING_OFFSET) else { return };
+    let Some(fwd_off) = to_offset(forwarding) else { return };
+    let Ok(fwd_about) = it.mem.read_u64(fwd_off + BYREF_FLAGS_OFFSET) else { return };
+    let fwd_flags = fwd_about as u32;
+    let refcount = fwd_flags & BLOCK_REFCOUNT_MASK;
+
+    if refcount != 0 {
+        // Already heap-resident: take a reference when owned, latching at
+        // the mask value like libclosure's `latching_incr_int`.
+        if fwd_flags & BLOCK_BYREF_NEEDS_FREE != 0 && refcount != BLOCK_REFCOUNT_MASK {
+            let bumped = (fwd_about & !0xffff_ffff) | (fwd_flags + 2) as u64;
+            let _ = it.mem.write_u64(fwd_off + BYREF_FLAGS_OFFSET, bumped);
+        }
+        let _ = it.mem.write_u64(slot_off, forwarding);
+        return;
+    }
+
+    // Stack-resident byref: copy it to guest heap storage and patch the
+    // header (isa = NULL, forwarding = self, flags gain NEEDS_FREE and an
+    // initial logical refcount of 2, stored as 4).
+    let Ok(src_about) = it.mem.read_u64(src_off + BYREF_FLAGS_OFFSET) else { return };
+    let src_flags = src_about as u32;
+    let size = (src_about >> 32) as usize;
+    let needed = if src_flags & BLOCK_BYREF_HAS_COPY_DISPOSE != 0 {
+        let extended = src_flags & BLOCK_BYREF_LAYOUT_MASK == BLOCK_BYREF_LAYOUT_EXTENDED;
+        BYREF_KEEP_OFFSET + 16 + if extended { 8 } else { 0 }
+    } else {
+        BYREF_FLAGS_OFFSET + 8
+    };
+    if size < needed || size > (1 << 20) {
+        return;
+    }
+    let Ok(copy) = it.guest_alloc(size, 16) else { return };
+    let Some(copy_off) = to_offset(copy) else { return };
+    let Ok(bytes) = it.mem.read(src_off, size) else { return };
+    let mut buf = bytes.to_vec();
+    buf[0..8].fill(0);
+    buf[8..16].copy_from_slice(&copy.to_le_bytes());
+    let new_flags = src_flags | BLOCK_BYREF_NEEDS_FREE | 4;
+    let header = ((size as u64) << 32) | new_flags as u64;
+    buf[BYREF_FLAGS_OFFSET..BYREF_FLAGS_OFFSET + 8].copy_from_slice(&header.to_le_bytes());
+    if it.mem.write(copy_off, &buf).is_err() {
+        return;
+    }
+    // Point the stack original at the heap copy before running the keep
+    // helper, which resolves the capture through the forwarding pointer.
+    let _ = it.mem.write_u64(src_off + BYREF_FORWARDING_OFFSET, copy);
+    let _ = it.mem.write_u64(slot_off, copy);
+    if src_flags & BLOCK_BYREF_HAS_COPY_DISPOSE != 0 {
+        if let Ok(keep) = it.mem.read_u64(copy_off + BYREF_KEEP_OFFSET) {
+            if keep != 0 && to_offset(keep).is_some() {
+                let _ = it.invoke_guest_full(keep, &[copy, src], &[]);
+            }
+        }
+    }
+}
+
+/// Reads the extended block layout description (`Block_descriptor_3`).
+fn block_extended_layout(it: &Interpreter, info: &GuestBlockInfo) -> Option<u64> {
+    if info.flags & BLOCK_HAS_EXTENDED_LAYOUT == 0 {
+        return None;
+    }
+    // Layout follows Block_descriptor_1 (reserved, size) and the optional
+    // Block_descriptor_2 (copy, dispose), inside Block_descriptor_3
+    // (signature, layout).
+    let desc_off = to_offset(info.desc)?;
+    let mut desc3 = desc_off.checked_add(16)?;
+    if info.flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+        desc3 = desc3.checked_add(16)?;
+    }
+    it.mem.read_u64(desc3.checked_add(8)?).ok()
+}
+
+/// Appends the block-relative offsets of byref captures described by an
+/// out-of-line layout byte string. `byref_opcode` is 4 for the extended
+/// layout encoding and 5 for out-of-line generic helper info. Each byte is
+/// `0xPN` with P = opcode and N = count - 1; opcode 1 skips bytes, all
+/// other opcodes consume pointer words, and opcode 0 ends the layout.
+fn collect_byref_offsets(
+    it: &Interpreter,
+    mut p_off: usize,
+    byref_opcode: u8,
+    size: usize,
+    out: &mut Vec<usize>,
+) {
+    let mut offset = BLOCK_HEADER_SIZE;
+    while offset < size {
+        let Ok(byte) = it.mem.read(p_off, 1).map(|s| s[0]) else { break };
+        p_off += 1;
+        let opcode = byte >> 4;
+        if opcode == 0 {
+            break;
+        }
+        let count = (byte & 0xf) as usize + 1;
+        if opcode == byref_opcode {
+            out.extend((0..count).map(|i| offset + i * 8));
+            offset += count * 8;
+        } else if opcode == 1 {
+            offset += count;
+        } else {
+            offset += count * 8;
+        }
+    }
+}
+
+/// Collects `__block` byref capture offsets for a block whose descriptor
+/// relies on generic block helpers (no custom copy helper).
+fn generic_byref_offsets(it: &Interpreter, info: &GuestBlockInfo) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let size = info.size as usize;
+    if let Some(layout) = block_extended_layout(it, info) {
+        if layout < 0x1000 {
+            // Compact encoding 0xXYZ: X strong, Y byref, Z weak pointers.
+            let strong = ((layout >> 8) & 0xf) as usize;
+            let byref = ((layout >> 4) & 0xf) as usize;
+            offsets.extend((0..byref).map(|i| BLOCK_HEADER_SIZE + (strong + i) * 8));
+            return offsets;
+        }
+        if let Some(layout_off) = to_offset(layout) {
+            collect_byref_offsets(it, layout_off, 4, size, &mut offsets);
+            return offsets;
+        }
+    }
+
+    // Newer descriptors carry generic helper info in the word just before
+    // the descriptor address point, with the helper kind in bits 14..15 of
+    // the in-descriptor flags (`Block_descriptor_1::reserved`).
+    let Some(desc_off) = to_offset(info.desc) else { return offsets };
+    if desc_off < 8 {
+        return offsets;
+    }
+    let (Ok(in_desc_flags), Ok(helper_info)) =
+        (it.mem.read_u32(desc_off), it.mem.read_u64(desc_off - 8))
+    else {
+        return offsets;
+    };
+    match (in_desc_flags >> 14) & 3 {
+        BLOCK_GENERIC_HELPER_INLINE => {
+            // Inline helper info: 4-bit counts for consecutive strong,
+            // block, byref and weak pointer captures.
+            let strong = ((helper_info >> 8) & 0xf) as usize;
+            let blocks = ((helper_info >> 12) & 0xf) as usize;
+            let byref = ((helper_info >> 16) & 0xf) as usize;
+            offsets.extend(
+                (0..byref).map(|i| BLOCK_HEADER_SIZE + (strong + blocks + i) * 8),
+            );
+        }
+        BLOCK_GENERIC_HELPER_OUTOFLINE => {
+            // One reserved leading byte, then (opcode, count - 1) bytes
+            // using the generic helper opcodes (5 = byref).
+            if let Some(helper_off) = to_offset(helper_info) {
+                collect_byref_offsets(it, helper_off + 1, 5, size, &mut offsets);
+            }
+        }
+        _ => {}
+    }
+    offsets
 }
 
 pub const BLOCK_CACHE_SLOTS: usize = 512;
