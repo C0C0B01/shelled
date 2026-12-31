@@ -697,6 +697,8 @@ pub fn load_image(interp: &mut Interpreter, sections: &[SectionInfo]) -> Result<
         if batch_strings {
             let mut entries: Vec<u64> = Vec::new();
             let mut cstrs: Vec<u64> = Vec::new();
+            let mut flags: Vec<u64> = Vec::new();
+            let mut lengths: Vec<u64> = Vec::new();
             for sec in sections.iter().filter(|s| s.sectname == "__cfstring") {
                 let count = sec.size / 32;
                 for j in 0..count {
@@ -707,6 +709,8 @@ pub fn load_image(interp: &mut Interpreter, sections: &[SectionInfo]) -> Result<
                     }
                     entries.push(entry);
                     cstrs.push(cstr_ptr);
+                    flags.push(read_u64(interp, entry + 8).unwrap_or(0));
+                    lengths.push(read_u64(interp, entry + 24).unwrap_or(0));
                 }
             }
             if !entries.is_empty() {
@@ -715,6 +719,8 @@ pub fn load_image(interp: &mut Interpreter, sections: &[SectionInfo]) -> Result<
                     "shelled_internal_objc_make_strings_batch",
                     &[
                         cstrs.as_ptr() as u64,
+                        flags.as_ptr() as u64,
+                        lengths.as_ptr() as u64,
                         hosts.as_mut_ptr() as u64,
                         entries.len() as u64,
                     ],
@@ -741,9 +747,12 @@ pub fn load_image(interp: &mut Interpreter, sections: &[SectionInfo]) -> Result<
                     if read_cstr(interp, cstr_ptr).is_none() {
                         continue;
                     }
-                    if let Some(host) = interp
-                        .invoke_internal_host("shelled_internal_objc_make_string", &[cstr_ptr])
-                    {
+                    let flags = read_u64(interp, entry + 8).unwrap_or(0);
+                    let length = read_u64(interp, entry + 24).unwrap_or(0);
+                    if let Some(host) = interp.invoke_internal_host(
+                        "shelled_internal_objc_make_string",
+                        &[cstr_ptr, flags, length],
+                    ) {
                         if host != 0 {
                             interp.cfstrings.insert(entry, host);
                             interp.mark_cfstring_page(entry);

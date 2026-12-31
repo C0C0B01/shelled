@@ -2218,6 +2218,52 @@ static uint64_t shelled_host_object_class(uint64_t obj) {
     return obj ? UVALOBJ(object_getClass(IDPTR(obj))) : 0;
 }
 
+static uint64_t make_cfstring_host(void *interp, uint64_t ptr, uint64_t flags, uint64_t length) {
+    const uint64_t max_len = 1ull << 22;
+    if (flags & 0x10) {
+        if (length > max_len) return 0;
+        size_t bytes = (size_t)length * sizeof(unichar);
+        const void *chars = NULL;
+        void *copy = NULL;
+        if (is_guest_addr(ptr) && !guest_is_host_mapped(interp)) {
+            if (bytes) {
+                copy = malloc(bytes);
+                if (!copy) return 0;
+                if (guest_mem_read(interp, ptr, copy, bytes) != 0) {
+                    free(copy);
+                    return 0;
+                }
+            }
+            chars = copy;
+        } else {
+            chars = (const void *)PTR(ptr);
+        }
+        NSString *str = (!chars || length == 0)
+            ? @""
+            : [[NSString alloc] initWithCharacters:(const unichar *)chars length:(NSUInteger)length];
+        free(copy);
+        return str ? UVAL((__bridge_retained void *)str) : 0;
+    }
+    if (is_guest_addr(ptr) && !guest_is_host_mapped(interp)) {
+        const char *s = shelled_guest_read_cstr(interp, ptr);
+        if (!s) return 0;
+        size_t len = strlen(s);
+        if (len > max_len) return 0;
+        NSString *str = [[NSString alloc] initWithBytes:s
+                                                   length:len
+                                                 encoding:NSUTF8StringEncoding];
+        return str ? UVAL((__bridge_retained void *)str) : 0;
+    }
+    const char *cstr = (const char *)PTR(ptr);
+    if (!cstr) return 0;
+    size_t len = strlen(cstr);
+    if (len > max_len) return 0;
+    NSString *str = [[NSString alloc] initWithBytes:cstr
+                                              length:len
+                                            encoding:NSUTF8StringEncoding];
+    return str ? UVAL((__bridge_retained void *)str) : 0;
+}
+
 static uint64_t host_bridge(void *ctx, void *interp, const char *name, ShelledGuestRegs *r) {
     (void)ctx;
     uint64_t *x = r->x;
@@ -2631,28 +2677,17 @@ static uint64_t host_bridge(void *ctx, void *interp, const char *name, ShelledGu
         return UVALOBJ(object_getClass(IDPTR(x[0])));
     }
     if (strcmp(name, "shelled_internal_objc_make_string") == 0) {
-        NSString *holder = nil;
-        const char *cstr = string_any_cstr(interp, x[0], &holder);
-        if (!cstr) return 0;
-        NSString *str = [[NSString alloc] initWithBytes:cstr
-                                                length:strlen(cstr)
-                                              encoding:NSUTF8StringEncoding];
-        return str ? UVAL((__bridge_retained void *)str) : 0;
+        return make_cfstring_host(interp, x[0], x[1], x[2]);
     }
     if (strcmp(name, "shelled_internal_objc_make_strings_batch") == 0) {
         uint64_t *cstrs = (uint64_t *)PTR(x[0]);
-        uint64_t *out = (uint64_t *)PTR(x[1]);
-        uint64_t count = x[2];
-        if (!cstrs || !out) return 0;
+        uint64_t *flags = (uint64_t *)PTR(x[1]);
+        uint64_t *lengths = (uint64_t *)PTR(x[2]);
+        uint64_t *out = (uint64_t *)PTR(x[3]);
+        uint64_t count = x[4];
+        if (!cstrs || !flags || !lengths || !out) return 0;
         for (uint64_t i = 0; i < count; i++) {
-            uint64_t p = cstrs[i];
-            NSString *holder = nil;
-            const char *cstr = p ? string_any_cstr(interp, p, &holder) : NULL;
-            NSString *str = cstr ? [[NSString alloc] initWithBytes:cstr
-                                                            length:strlen(cstr)
-                                                          encoding:NSUTF8StringEncoding]
-                                 : nil;
-            out[i] = str ? UVAL((__bridge_retained void *)str) : 0;
+            out[i] = make_cfstring_host(interp, cstrs[i], flags[i], lengths[i]);
         }
         return count;
     }
