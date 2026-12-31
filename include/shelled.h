@@ -46,6 +46,7 @@ uint64_t shelled_dlopen(void *handle, const char *path, uint64_t flags);
 // (`shelled_last_error` on the default interpreter).
 uint64_t shelled_dlopen_default(const char *path, uint64_t flags);
 uint64_t shelled_dlsym_export(void *handle, int image, const char *symbol);
+uint64_t shelled_dlsym_guest(void *handle, const char *symbol);
 int shelled_dlclose(void *handle, uint64_t image_handle);
 int shelled_load_dylib(void *handle, const char *path);
 int shelled_load_dylib_bytes(void *handle, const char *name, const uint8_t *data, size_t len);

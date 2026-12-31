@@ -569,6 +569,38 @@ __asm__(
 "ret\n"
 );
 
+__asm__(
+".text\n"
+".p2align 4\n"
+".globl _shelled_host_call_full_guest\n"
+"_shelled_host_call_full_guest:\n"
+"sub sp, sp, #0x40\n"
+"stp x30, x20, [sp, #0x10]\n"
+"str x3, [sp, #0x20]\n"
+"str x4, [sp, #0x28]\n"
+"mov x9, x0\n"
+"mov x10, x1\n"
+"mov x11, x2\n"
+"ldp x0, x1, [x10, #0]\n"
+"ldp x2, x3, [x10, #0x10]\n"
+"ldp x4, x5, [x10, #0x20]\n"
+"ldp x6, x7, [x10, #0x30]\n"
+"ldr x8, [x10, #0x40]\n"
+"ldp q0, q1, [x11, #0]\n"
+"ldp q2, q3, [x11, #0x20]\n"
+"ldp q4, q5, [x11, #0x40]\n"
+"ldp q6, q7, [x11, #0x60]\n"
+"ldr x20, [sp, #0x28]\n"
+"blr x9\n"
+"ldr x10, [sp, #0x20]\n"
+"stp q0, q1, [x10, #0x10]\n"
+"stp q2, q3, [x10, #0x30]\n"
+"stp x0, x1, [x10, #0]\n"
+"ldp x30, x20, [sp, #0x10]\n"
+"add sp, sp, #0x40\n"
+"ret\n"
+);
+
 // Same as shelled_host_call_full, but copies up to 512 bytes of outgoing
 // stack arguments from a host-readable buffer into the host stack at [sp]
 // before calling fn. This is required for Apple arm64 variadic arguments
@@ -3823,10 +3855,20 @@ static uint64_t host_bridge(void *ctx, void *interp, const char *name, ShelledGu
         return shelled_dlopen(interp, path ? path : "", x[1]);
     }
     if (strcmp(name, "dlsym") == 0) {
-        int image_index = (int)x[0] - 1;
+        uint64_t handle = x[0];
         NSString *holder = nil;
         const char *symbol = string_any_cstr(interp, x[1], &holder);
-        return shelled_dlsym_export(interp, image_index, symbol ? symbol : "");
+        if (!symbol) return 0;
+        if (handle == (uint64_t)(uintptr_t)RTLD_DEFAULT ||
+            handle == (uint64_t)(uintptr_t)RTLD_SELF ||
+            handle == (uint64_t)(uintptr_t)RTLD_NEXT ||
+            handle == (uint64_t)(uintptr_t)RTLD_MAIN_ONLY) {
+            void *host_symbol = dlsym(RTLD_DEFAULT, symbol);
+            if (host_symbol) return UVAL(host_symbol);
+            return shelled_dlsym_guest(interp, symbol);
+        }
+        int image_index = (int)(intptr_t)handle - 1;
+        return shelled_dlsym_export(interp, image_index, symbol);
     }
     if (strcmp(name, "dlclose") == 0) {
         return (uint64_t)(int64_t)shelled_dlclose(interp, x[0]);
