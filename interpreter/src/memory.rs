@@ -245,6 +245,19 @@ impl GuestMemory {
         Some(off)
     }
 
+    /// Guest address -> offset, but only when the whole `[addr, addr+len)`
+    /// range lies inside guest memory. Use this before any raw-pointer
+    /// access so out-of-range accesses near the end of the window trap
+    /// instead of relying on the backing allocation's guard band.
+    #[inline(always)]
+    pub fn off_len(&self, addr: u64, len: usize) -> Option<usize> {
+        let off = self.off(addr)?;
+        match off.checked_add(len) {
+            Some(end) if end <= MEM_SIZE => Some(off),
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     pub fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.raw_ptr(), MEM_SIZE) }
@@ -288,9 +301,14 @@ impl GuestMemory {
     pub fn note_write_range(&mut self, offset: usize, len: usize) {
         let first = offset >> 12;
         let last = (offset + len.max(1) - 1) >> 12;
+        if first == last {
+            let p = first & (CODE_PAGES - 1);
+            self.code_gen[p] = self.code_gen[p].wrapping_add(1);
+            return;
+        }
         for p in first..=last {
-            self.code_gen[p & (CODE_PAGES - 1)] =
-                self.code_gen[p & (CODE_PAGES - 1)].wrapping_add(1);
+            let i = p & (CODE_PAGES - 1);
+            self.code_gen[i] = self.code_gen[i].wrapping_add(1);
         }
     }
 
@@ -302,33 +320,40 @@ impl GuestMemory {
         Ok(())
     }
 
+    #[inline(always)]
     pub fn read_u8(&self, offset: usize) -> Result<u8, String> {
         Ok(self.read(offset, 1)?[0])
     }
 
+    #[inline(always)]
     pub fn read_u16(&self, offset: usize) -> Result<u16, String> {
         let b = self.read(offset, 2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
+    #[inline(always)]
     pub fn read_u32(&self, offset: usize) -> Result<u32, String> {
         let b = self.read(offset, 4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline(always)]
     pub fn read_u64(&self, offset: usize) -> Result<u64, String> {
         let b = self.read(offset, 8)?;
         Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
+    #[inline(always)]
     pub fn write_u16(&mut self, offset: usize, v: u16) -> Result<(), String> {
         self.write(offset, &v.to_le_bytes())
     }
 
+    #[inline(always)]
     pub fn write_u32(&mut self, offset: usize, v: u32) -> Result<(), String> {
         self.write(offset, &v.to_le_bytes())
     }
 
+    #[inline(always)]
     pub fn write_u64(&mut self, offset: usize, v: u64) -> Result<(), String> {
         self.write(offset, &v.to_le_bytes())
     }

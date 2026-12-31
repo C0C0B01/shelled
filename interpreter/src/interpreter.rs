@@ -75,6 +75,45 @@ pub const NZCV_C: u32 = 1 << 29;
 pub const NZCV_V: u32 = 1 << 28;
 const NZCV_MASK: u32 = NZCV_N | NZCV_Z | NZCV_C | NZCV_V;
 
+/// Precomputed A64 condition-code truth table indexed by
+/// `(cond << 4) | (nzcv >> 28)`. Turns every conditional branch/select into
+/// a single load instead of a chain of flag extracts and branches.
+const fn build_cond_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut cond = 0usize;
+    while cond < 16 {
+        let mut f = 0usize;
+        while f < 16 {
+            let n = f & 8 != 0;
+            let z = f & 4 != 0;
+            let c = f & 2 != 0;
+            let v = f & 1 != 0;
+            let holds = match cond {
+                0x0 => z,
+                0x1 => !z,
+                0x2 => c,
+                0x3 => !c,
+                0x4 => n,
+                0x5 => !n,
+                0x6 => v,
+                0x7 => !v,
+                0x8 => c && !z,
+                0x9 => !c || z,
+                0xA => n == v,
+                0xB => n != v,
+                0xC => !z && (n == v),
+                0xD => z || (n != v),
+                _ => true,
+            };
+            table[(cond << 4) | f] = holds;
+            f += 1;
+        }
+        cond += 1;
+    }
+    table
+}
+static COND_TABLE: [bool; 256] = build_cond_table();
+
 /// Guest image thread-local storage region. `desc_lo..desc_hi` covers the
 /// image's `__thread_vars` descriptors; each thread lazily allocates one
 /// guest block of `size` bytes initialized from `template_addr`.
@@ -120,13 +159,26 @@ struct InvokeSaved {
     nzcv: u32,
 }
 
+/// A decoded block is at most MAX_BLOCK_INSNS * 12 bytes (< 4 KiB), so it
+/// touches at most two guest pages. Watch pages are GOT slots referenced by
+/// a stub at the block's single terminating control-flow instruction.
+const MAX_BLOCK_PAGES: usize = 4;
+const MAX_WATCH_PAGES: usize = 2;
+
 struct CachedBlock {
     start_off: usize,
     end_off: usize,
-    /// Page-write generations captured when this block was decoded.
-    page_gen: u32,
-    page_gen_last: u32,
-    insns: Vec<DecodedInsn>,
+    /// Page-write generations for every guest page this block covers,
+    /// starting at `start_off >> 12` (only the first `page_count` valid).
+    page_gens: [u32; MAX_BLOCK_PAGES],
+    page_count: u8,
+    /// (page, generation) pairs the block's decode depends on
+    /// (import-stub GOT slots whose target classification was baked into
+    /// CallHost/CallGuest/Branch).
+    watch_pages: [usize; MAX_WATCH_PAGES],
+    watch_gens: [u32; MAX_WATCH_PAGES],
+    watch_count: u8,
+    insns: Box<[DecodedInsn]>,
     /// Direct chaining to the next sequentially-executed block.
     fallthrough_next: Cell<*const CachedBlock>,
     /// Direct chaining for up to two taken targets per decoded block.
@@ -568,11 +620,11 @@ fn is_fp_simd_word(i: u32) -> bool {
         || i & 0x9FF8_0400 == 0x0F00_0400
         || i & 0xFFA0_1FE0 == 0x1E20_1000
         || i & 0xFFA0_7C00 == 0x1E20_4000
-        || i & 0xFF20_0C00 == 0x1E20_0800
-        || (i >> 24) == 0x1F
-        || i & 0xFF20_0C00 == 0x1E20_0C00
-        || i & 0xFF20_FC00 == 0x1E20_2000
-        || i & 0x7F20_FC00 == 0x1E20_0000
+        || i & 0xFFA0_0C00 == 0x1E20_0800
+        || (i >> 24) == 0x1F && i & 0x0080_0000 == 0
+        || i & 0xFFA0_0C00 == 0x1E20_0C00
+        || i & 0xFFA0_FC00 == 0x1E20_2000
+        || i & 0x7FA0_FC00 == 0x1E20_0000
         // Common NEON vector ops decoded directly in the fast path.
         || i & 0xBFE0_FC00 == 0x0E00_0C00
         || i & 0xBFE0_FC00 == 0x0E00_0400
@@ -617,6 +669,7 @@ fn vec_put_lane(bytes: &mut [u8; 16], idx: usize, es: usize, val: u64) {
     bytes[off..off + es].copy_from_slice(&le[..es]);
 }
 
+#[inline(always)]
 fn decode_adr(word: u32, insn_pc: u64) -> (u8, u64) {
     let op = word & (1 << 31) != 0;
     let immlo = ((word >> 29) & 0x3) as i64;
@@ -636,6 +689,11 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
     let i = word;
     let sf = i & (1 << 31) != 0;
     let sf_bit: u8 = sf as u8;
+    // Load/store exclusive, acquire/release and LSE atomics are executed by
+    // the raw path so they do not collide with the load/store fast decode.
+    if i & 0x3F00_0000 == 0x0800_0000 || i & 0x3F20_0000 == 0x3820_0000 {
+        return (DecodedOp::Raw(i), false);
+    }
     // Hints (NOP etc.).
     if i & 0xFFFF_F000 == 0xD503_2000 || i & 0xFFFF_F000 == 0xD503_3000 {
         return (DecodedOp::Nop, false);
@@ -1013,11 +1071,11 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
     if (i >> 23) & 0x3F == 0b100110 {
         let opc = (i >> 29) & 0x3;
         let n_bit = i & (1 << 22) != 0;
-        if !sf && n_bit {
-            return (DecodedOp::Raw(i), false);
-        }
         let immr = ((i >> 16) & 0x3F) as u8;
         let imms = ((i >> 10) & 0x3F) as u8;
+        if (!sf && n_bit) || (!sf && (immr >= 32 || imms >= 32)) {
+            return (DecodedOp::Raw(i), false);
+        }
         let rn = ((i >> 5) & 0x1F) as u8;
         let rd = (i & 0x1F) as u8;
         return (
@@ -1231,7 +1289,7 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
             false,
         );
     }
-    if i & 0xFF20_0C00 == 0x1E20_0800 {
+    if i & 0xFFA0_0C00 == 0x1E20_0800 {
         return (
             DecodedOp::FpData2 {
                 rd: (i & 0x1F) as u8,
@@ -1243,7 +1301,7 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
             false,
         );
     }
-    if (i >> 24) == 0x1F {
+    if (i >> 24) == 0x1F && i & 0x0080_0000 == 0 {
         let flags = (((i >> 22) & 1) as u8)
             | ((((i >> 21) & 1) as u8) << 1)
             | ((((i >> 15) & 1) as u8) << 2);
@@ -1258,7 +1316,7 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
             false,
         );
     }
-    if i & 0xFF20_0C00 == 0x1E20_0C00 {
+    if i & 0xFFA0_0C00 == 0x1E20_0C00 {
         return (
             DecodedOp::FpCsel {
                 rd: (i & 0x1F) as u8,
@@ -1270,7 +1328,7 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
             false,
         );
     }
-    if i & 0xFF20_FC00 == 0x1E20_2000 {
+    if i & 0xFFA0_FC00 == 0x1E20_2000 {
         return (
             DecodedOp::FpCmp {
                 rn: ((i >> 5) & 0x1F) as u8,
@@ -1281,7 +1339,7 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
             false,
         );
     }
-    if i & 0x7F20_FC00 == 0x1E20_0000 {
+    if i & 0x7FA0_FC00 == 0x1E20_0000 {
         let flags = (((i >> 31) & 1) as u8) | ((((i >> 22) & 1) as u8) << 1);
         return (
             DecodedOp::FpGp {
@@ -1393,11 +1451,14 @@ fn decode_fast_op(word: u32, insn_pc: u64) -> (DecodedOp, bool) {
             false,
         );
     }
-    // Vector integer compares: CMGT / CMGE (signed) and CMEQ.
+    // Vector integer compares: CMGT/CMGE/CMHI/CMHS/CMEQ/CMTST.
     let cmp = match i & 0xBF20_FC00 {
-        0x0E20_3400 => Some(0u8), // CMGT
-        0x0E20_3C00 => Some(1),   // CMGE
+        0x0E20_3400 => Some(0u8), // CMGT (signed)
+        0x0E20_3C00 => Some(1),   // CMGE (signed)
         0x2E20_8C00 => Some(2),   // CMEQ (U=1)
+        0x2E20_3400 => Some(3),   // CMHI (unsigned)
+        0x2E20_3C00 => Some(4),   // CMHS (unsigned)
+        0x0E20_8C00 => Some(5),   // CMTST
         _ => None,
     };
     if let Some(kind) = cmp {
@@ -1745,6 +1806,12 @@ pub struct Interpreter {
     pub pc: u64,
     /// Packed APSR flags N/Z/C/V in bits 31..28.
     pub nzcv: u32,
+    /// FP control/status registers (rounding mode lives in FPCR[23:22]).
+    pub fpcr: u32,
+    pub fpsr: u32,
+    /// Outstanding exclusive monitor reservation (address, size) for
+    /// LDXR/STXR pairs.
+    exclusive: Option<(u64, usize)>,
     /// Vector/FP registers q0..q31 (128-bit).
     pub v: [u128; 32],
 
@@ -1829,6 +1896,8 @@ pub struct Interpreter {
     pub block_isas: [u64; 8],
     ir_cache: Vec<Option<Rc<CachedBlock>>>,
     ir_cache_way: Vec<u8>,
+    /// Single-entry most-recently-used block cache for the hot lookup path.
+    hot_block: Option<(usize, *const CachedBlock)>,
     /// Blocks are kept alive for the interpreter lifetime so cached
     /// CachedBlock pointers can be chained directly without Rc traffic or
     /// use-after-free when a hash slot is replaced.
@@ -1847,6 +1916,9 @@ impl Interpreter {
             sp: 0,
             pc: 0,
             nzcv: NZCV_Z,
+            fpcr: 0,
+            fpsr: 0,
+            exclusive: None,
             v: [0; 32],
             bridge: BridgeTable::new(),
             images: Vec::new(),
@@ -1894,6 +1966,7 @@ impl Interpreter {
             block_isas: [0; 8],
             ir_cache: (0..BLOCK_CACHE_SIZE).map(|_| None).collect(),
             ir_cache_way: vec![0; BLOCK_CACHE_SETS],
+            hot_block: None,
             decoded_arena: Vec::new(),
             decoded_reset_pending: false,
             run_depth: 0,
@@ -1992,7 +2065,7 @@ impl Interpreter {
         (h as usize) & (GUEST_MSG_NEG_SIZE - 1)
     }
 
-    #[inline]
+    #[inline(always)]
     fn lookup_guest_msg_imp(&mut self, cls: u64, sel: u64) -> Option<u64> {
         let neg_slot = Self::guest_msg_neg_slot(cls, sel);
         let neg = self.guest_msg_neg[neg_slot];
@@ -2965,9 +3038,10 @@ impl Interpreter {
 
     #[inline(always)]
     fn logical_flags(&mut self, value: u64, sf: bool) {
+        // Logical operations set N/Z and clear C/V (unlike arithmetic ones).
         let mask = if sf { u64::MAX } else { 0xFFFF_FFFF };
         let sign_bit = if sf { 1u64 << 63 } else { 1u64 << 31 };
-        let mut f = self.nzcv & !(NZCV_N | NZCV_Z | NZCV_V);
+        let mut f = 0u32;
         if value & sign_bit != 0 {
             f |= NZCV_N;
         }
@@ -2977,35 +3051,107 @@ impl Interpreter {
         self.nzcv = f;
     }
 
+    /// Execute a data-processing (3 source) instruction. Width handling is
+    /// done by the caller (widening forms always write 64 bits; MADD/MSUB
+    /// and the MULH forms follow `sf`).
+    #[inline(always)]
+    fn data3_src_exec(
+        &self,
+        sf: bool,
+        o0: bool,
+        op31: u8,
+        rn: usize,
+        rm: usize,
+        ra: usize,
+    ) -> Result<u64, String> {
+        let a = self.get_reg(rn, true);
+        let b = self.get_reg(rm, true);
+        let acc = self.get_reg(ra, true);
+        let result = match op31 {
+            0b000 => {
+                if sf {
+                    if o0 {
+                        acc.wrapping_sub(a.wrapping_mul(b))
+                    } else {
+                        acc.wrapping_add(a.wrapping_mul(b))
+                    }
+                } else {
+                    let prod = (a as u32).wrapping_mul(b as u32);
+                    if o0 {
+                        (acc as u32).wrapping_sub(prod) as u64
+                    } else {
+                        (acc as u32).wrapping_add(prod) as u64
+                    }
+                }
+            }
+            0b001 => {
+                // SMADDL/SMSUBL: Wn * Wm sign-extended, 64-bit accumulate.
+                let prod =
+                    ((a as u32 as i32 as i64).wrapping_mul(b as u32 as i32 as i64)) as u64;
+                if o0 {
+                    acc.wrapping_sub(prod)
+                } else {
+                    acc.wrapping_add(prod)
+                }
+            }
+            0b010 => {
+                // SMULH: high half of the signed product, at the operand width.
+                if sf {
+                    ((a as i64 as i128).wrapping_mul(b as i64 as i128) >> 64) as u64
+                } else {
+                    let prod = (a as u32 as i32 as i64).wrapping_mul(b as u32 as i32 as i64);
+                    ((prod >> 32) as u32) as u64
+                }
+            }
+            0b101 => {
+                // UMADDL/UMSUBL: Wn * Wm zero-extended, 64-bit accumulate.
+                let prod = (a as u32 as u64).wrapping_mul(b as u32 as u64);
+                if o0 {
+                    acc.wrapping_sub(prod)
+                } else {
+                    acc.wrapping_add(prod)
+                }
+            }
+            0b110 => {
+                // UMULH: high half of the unsigned product, at the operand width.
+                if sf {
+                    ((a as u128).wrapping_mul(b as u128) >> 64) as u64
+                } else {
+                    let prod = (a as u32 as u64).wrapping_mul(b as u32 as u64);
+                    (prod >> 32) & 0xFFFF_FFFF
+                }
+            }
+            _ => return Err(format!("unsupported 3-source op31 {op31:#b}")),
+        };
+        Ok(result)
+    }
+
     #[inline(always)]
     fn cond_true(&self, cond: u32) -> bool {
-        let f = self.nzcv;
-        let n = f & NZCV_N != 0;
-        let z = f & NZCV_Z != 0;
-        let c = f & NZCV_C != 0;
-        let v = f & NZCV_V != 0;
-        match cond {
-            0x0 => z,
-            0x1 => !z,
-            0x2 => c,
-            0x3 => !c,
-            0x4 => n,
-            0x5 => !n,
-            0x6 => v,
-            0x7 => !v,
-            0x8 => c && !z,
-            0x9 => !c || z,
-            0xA => n == v,
-            0xB => n != v,
-            0xC => !z && (n == v),
-            0xD => z || (n != v),
-            // AL/NV: always true.
-            _ => true,
-        }
+        COND_TABLE[(((cond & 0xF) as usize) << 4) | ((self.nzcv >> 28) as usize & 0xF)]
     }
 
     fn check_host_addr(addr: u64) -> Result<(), String> {
-        if addr < 0x1000 {
+        // On Apple arm64e data pointers may carry PAC/top-byte bits, so only
+        // reject the low null page there; other hosts also reject values
+        // outside the canonical 47-bit user VA range.
+        #[cfg(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        ))]
+        let too_high = false;
+        #[cfg(not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )))]
+        let too_high = addr > 0x0000_7FFF_FFFF_FFFF;
+        if addr < 0x1000 || too_high {
             return Err(format!(
                 "host memory fault: address {addr:#x} is null/unmapped"
             ));
@@ -3015,11 +3161,13 @@ impl Interpreter {
 
     #[inline(always)]
     fn ld(&self, addr: u64, size: usize) -> Result<u64, String> {
-        if let Some(off) = self.mem.off(addr) {
-            if size == 0 || size > 8 {
-                return Err("bad load size".to_string());
-            }
-            // Guard band makes any off < MEM_SIZE safe for <= 16-byte accesses.
+        if size == 0 || size > 8 {
+            return Err("bad load size".to_string());
+        }
+        if self.mem.off(addr).is_some() {
+            let off = self.mem.off_len(addr, size).ok_or_else(|| {
+                format!("guest memory fault: load of {size} bytes at {addr:#x} crosses end of guest memory")
+            })?;
             unsafe {
                 let p = self.mem.raw_ptr().add(off);
                 return Ok(match size {
@@ -3031,6 +3179,7 @@ impl Interpreter {
             }
         }
         Self::check_host_addr(addr)?;
+        verify_host_range(addr, size)?;
         unsafe {
             let p = addr as *const u8;
             match size {
@@ -3045,10 +3194,13 @@ impl Interpreter {
 
     #[inline(always)]
     fn st(&mut self, addr: u64, size: usize, value: u64) -> Result<(), String> {
-        if let Some(off) = self.mem.off(addr) {
-            if size == 0 || size > 8 {
-                return Err("bad store size".to_string());
-            }
+        if size == 0 || size > 8 {
+            return Err("bad store size".to_string());
+        }
+        if self.mem.off(addr).is_some() {
+            let off = self.mem.off_len(addr, size).ok_or_else(|| {
+                format!("guest memory fault: store of {size} bytes at {addr:#x} crosses end of guest memory")
+            })?;
             unsafe {
                 let p = self.mem.raw_mut_ptr().add(off);
                 match size {
@@ -3062,6 +3214,7 @@ impl Interpreter {
             return Ok(());
         }
         Self::check_host_addr(addr)?;
+        verify_host_range(addr, size)?;
         unsafe {
             let p = addr as *mut u8;
             match size {
@@ -3082,7 +3235,8 @@ impl Interpreter {
             return Ok(());
         }
         if let (Some(doff), Some(soff)) = (self.mem.off(dst), self.mem.off(src)) {
-            if doff + n <= self.mem.len() && soff + n <= self.mem.len() {
+            let fits = |off: usize| off.checked_add(n).map_or(false, |end| end <= self.mem.len());
+            if fits(doff) && fits(soff) {
                 unsafe {
                     let base = self.mem.bytes_mut().as_mut_ptr();
                     std::ptr::copy(base.add(soff), base.add(doff), n);
@@ -3097,6 +3251,8 @@ impl Interpreter {
         if self.mem.off(dst).is_none() && self.mem.off(src).is_none() {
             Self::check_host_addr(dst)?;
             Self::check_host_addr(src)?;
+            verify_host_range(dst, n)?;
+            verify_host_range(src, n)?;
             unsafe {
                 std::ptr::copy(src as *const u8, dst as *mut u8, n);
             }
@@ -3118,13 +3274,17 @@ impl Interpreter {
         if len > 16 {
             return Err("ld_small size > 16".to_string());
         }
-        if let Some(off) = self.mem.off(addr) {
+        if self.mem.off(addr).is_some() {
+            let off = self.mem.off_len(addr, len).ok_or_else(|| {
+                format!("guest memory fault: load of {len} bytes at {addr:#x} crosses end of guest memory")
+            })?;
             unsafe {
                 std::ptr::copy_nonoverlapping(self.mem.raw_ptr().add(off), out.as_mut_ptr(), len);
             }
             return Ok(out);
         }
         Self::check_host_addr(addr)?;
+        verify_host_range(addr, len)?;
         unsafe {
             std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), len);
         }
@@ -3137,7 +3297,10 @@ impl Interpreter {
         if len > 16 {
             return Err("st_small size > 16".to_string());
         }
-        if let Some(off) = self.mem.off(addr) {
+        if self.mem.off(addr).is_some() {
+            let off = self.mem.off_len(addr, len).ok_or_else(|| {
+                format!("guest memory fault: store of {len} bytes at {addr:#x} crosses end of guest memory")
+            })?;
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.mem.raw_mut_ptr().add(off), len);
             }
@@ -3145,6 +3308,7 @@ impl Interpreter {
             return Ok(());
         }
         Self::check_host_addr(addr)?;
+        verify_host_range(addr, len)?;
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, len);
         }
@@ -3152,10 +3316,14 @@ impl Interpreter {
     }
 
     fn st_bytes(&mut self, addr: u64, bytes: &[u8]) -> Result<(), String> {
-        if let Some(off) = self.mem.off(addr) {
+        if self.mem.off(addr).is_some() {
+            let off = self.mem.off_len(addr, bytes.len()).ok_or_else(|| {
+                format!("guest memory fault: store of {} bytes at {addr:#x} crosses end of guest memory", bytes.len())
+            })?;
             return self.mem.write(off, bytes);
         }
         Self::check_host_addr(addr)?;
+        verify_host_range(addr, bytes.len())?;
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
         }
@@ -3180,6 +3348,7 @@ impl Interpreter {
             return Ok(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));
         }
         Self::check_host_addr(addr)?;
+        verify_host_range(addr, 1)?;
         let mut len = 0usize;
         unsafe {
             while len < (1 << 20) && *(addr as *const u8).add(len) != 0 {
@@ -3592,10 +3761,10 @@ impl Interpreter {
         self.v[3] = (out.0[8] as u128) | ((out.0[9] as u128) << 64);
     }
 
-    #[inline]
+    #[inline(always)]
     fn block_cache_set(off: usize) -> usize {
-        let h = (off as u64 >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        (h >> 52) as usize & (BLOCK_CACHE_SETS - 1)
+        let x = (off as u64 >> 2) ^ (off as u64 >> 14);
+        ((x ^ (x >> 7)) as usize) & (BLOCK_CACHE_SETS - 1)
     }
 
     /// True when no write touched the guest pages this decoded block
@@ -3603,12 +3772,32 @@ impl Interpreter {
     /// (direct lookups, fallthrough links, branch-target memos).
     #[inline(always)]
     fn block_valid(&self, b: &CachedBlock) -> bool {
-        self.mem.page_gen(b.start_off >> 12) == b.page_gen
-            && self.mem.page_gen(b.end_off.saturating_sub(1) >> 12) == b.page_gen_last
+        let first_page = b.start_off >> 12;
+        let count = b.page_count as usize;
+        for i in 0..count {
+            if self.mem.page_gen(first_page + i) != b.page_gens[i] {
+                return false;
+            }
+        }
+        let wcount = b.watch_count as usize;
+        for i in 0..wcount {
+            if self.mem.page_gen(b.watch_pages[i]) != b.watch_gens[i] {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline(always)]
     fn get_cached_block(&mut self, off: usize) -> *const CachedBlock {
+        if let Some((hot_off, ptr)) = self.hot_block {
+            if hot_off == off {
+                let b = unsafe { &*ptr };
+                if self.block_valid(b) {
+                    return ptr;
+                }
+            }
+        }
         let set = Self::block_cache_set(off);
         let base = set * BLOCK_CACHE_WAYS;
         for w in 0..BLOCK_CACHE_WAYS {
@@ -3619,18 +3808,24 @@ impl Interpreter {
                     if b.referenced.get() == 0 {
                         b.referenced.set(1);
                     }
-                    return Rc::as_ptr(b);
+                    let ptr = Rc::as_ptr(b);
+                    self.hot_block = Some((off, ptr));
+                    return ptr;
                 }
             }
         }
-        self.decode_block(off, set)
+        let ptr = self.decode_block(off, set);
+        self.hot_block = Some((off, ptr));
+        ptr
     }
 
     #[inline(never)]
     fn decode_block(&mut self, off: usize, set: usize) -> *const CachedBlock {
         // The raw slice is valid for the whole decode; only caches are mutated.
         let mem = unsafe { std::slice::from_raw_parts(self.mem.raw_ptr(), self.mem.len()) };
-        let mut insns: Vec<DecodedInsn> = Vec::with_capacity(64);
+        let mut insns: Vec<DecodedInsn> = Vec::with_capacity(16);
+        let mut watch_pages = [0usize; MAX_WATCH_PAGES];
+        let mut watch_count = 0usize;
         let mut cur = off;
         let mut count = 0usize;
         while count < MAX_BLOCK_INSNS && cur + 4 <= mem.len() {
@@ -3663,6 +3858,10 @@ impl Interpreter {
                     DecodedOp::BranchLink { target } => {
                         if let Some((rt, off)) = recognize_stub(mem, target as usize) {
                             let slot = off as usize;
+                            if watch_count < MAX_WATCH_PAGES {
+                                watch_pages[watch_count] = slot >> 12;
+                                watch_count += 1;
+                            }
                             let got = if slot + 8 <= mem.len() {
                                 Some(u64::from_le_bytes([
                                     mem[slot],
@@ -3718,6 +3917,10 @@ impl Interpreter {
                     DecodedOp::Branch { target } => {
                         if let Some((rt, off)) = recognize_stub(mem, target as usize) {
                             let slot = off as usize;
+                            if watch_count < MAX_WATCH_PAGES {
+                                watch_pages[watch_count] = slot >> 12;
+                                watch_count += 1;
+                            }
                             let got = if slot + 8 <= mem.len() {
                                 Some(u64::from_le_bytes([
                                     mem[slot],
@@ -3777,12 +3980,29 @@ impl Interpreter {
                 break;
             }
         }
+        let first_page = off >> 12;
+        let last_page = cur.saturating_sub(1) >> 12;
+        let mut page_gens = [0u32; MAX_BLOCK_PAGES];
+        let mut page_count = 0usize;
+        let mut p = first_page;
+        while p <= last_page && page_count < MAX_BLOCK_PAGES {
+            page_gens[page_count] = self.mem.page_gen(p);
+            page_count += 1;
+            p += 1;
+        }
+        let mut watch_gens = [0u32; MAX_WATCH_PAGES];
+        for i in 0..watch_count {
+            watch_gens[i] = self.mem.page_gen(watch_pages[i]);
+        }
         let block = Rc::new(CachedBlock {
             start_off: off,
             end_off: cur,
-            page_gen: self.mem.page_gen(off >> 12),
-            page_gen_last: self.mem.page_gen(cur.saturating_sub(1) >> 12),
-            insns,
+            page_gens,
+            page_count: page_count as u8,
+            watch_pages,
+            watch_gens,
+            watch_count: watch_count as u8,
+            insns: insns.into_boxed_slice(),
             fallthrough_next: Cell::new(std::ptr::null()),
             branch_target_off: [Cell::new(u32::MAX), Cell::new(u32::MAX)],
             branch_target_ptr: [Cell::new(std::ptr::null()), Cell::new(std::ptr::null())],
@@ -3838,6 +4058,7 @@ impl Interpreter {
             *slot = None;
         }
         self.ir_cache_way.fill(0);
+        self.hot_block = None;
         self.decoded_arena.clear();
         self.decoded_reset_pending = false;
     }
@@ -3865,7 +4086,8 @@ impl Interpreter {
                 block_ptr = self.get_cached_block(off);
                 continue 'outer;
             }
-            let n = block.insns.len() as u64;
+            let insns = &*block.insns;
+            let n = insns.len() as u64;
             let start_off = block.start_off;
             let end_off = block.end_off;
             let fallthrough_next = &block.fallthrough_next;
@@ -3877,11 +4099,11 @@ impl Interpreter {
                 let mut flowed = false;
                 if *budget >= n {
                     *budget -= n;
-                    for (idx, insn) in block.insns.iter().enumerate() {
+                    for (idx, insn) in insns.iter().enumerate() {
                         match self.exec_decoded(insn.op, insn.next_off) {
                             Ok(true) => {
                                 // Branch taken early: refund instructions not executed.
-                                *budget += (block.insns.len() - idx - 1) as u64;
+                                *budget += (insns.len() - idx - 1) as u64;
                                 flowed = true;
                                 break;
                             }
@@ -3895,7 +4117,7 @@ impl Interpreter {
                         }
                     }
                 } else {
-                    for insn in &block.insns {
+                    for insn in insns {
                         if *budget == 0 {
                             self.pc = self.mem.addr(insn.next_off as usize);
                             return Err(format!(
@@ -4012,7 +4234,7 @@ impl Interpreter {
                 self.set_dst(base_rd as usize, true, page);
                 let addr = page.wrapping_add(offset as u64);
                 let v = if size == 3 {
-                    if let Some(o) = self.mem.off(addr) {
+                    if let Some(o) = self.mem.off_len(addr, 8) {
                         unsafe {
                             u64::from_le(std::ptr::read_unaligned(
                                 self.mem.raw_ptr().add(o) as *const u64
@@ -4041,7 +4263,7 @@ impl Interpreter {
                 let base = self.mem.addr(off as usize).wrapping_add(add_imm as u64);
                 self.set_dst(rd as usize, true, base);
                 let v = if size == 3 {
-                    if let Some(o) = self.mem.off(base) {
+                    if let Some(o) = self.mem.off_len(base, 8) {
                         unsafe {
                             u64::from_le(std::ptr::read_unaligned(
                                 self.mem.raw_ptr().add(o) as *const u64
@@ -4184,7 +4406,7 @@ impl Interpreter {
                     .get_sp_or_reg(rn as usize, true)
                     .wrapping_add((ldr_imm12 as u64) << size);
                 let elem = 1usize << size;
-                let v = if let Some(o) = self.mem.off(addr) {
+                let v = if let Some(o) = self.mem.off_len(addr, elem) {
                     unsafe {
                         let p = self.mem.raw_ptr().add(o);
                         match elem {
@@ -4257,6 +4479,8 @@ impl Interpreter {
             DecodedOp::AddReg { rd, rn, rm, flags } => {
                 let sf = flags & 1 != 0;
                 let sub = flags & 2 != 0;
+                // Shifted-register ADD/SUB: Rn/Rd=31 are ZR (SP requires the
+                // extended-register encoding, bit21=1, handled separately).
                 let a = self.get_reg(rn as usize, sf);
                 let b = self.get_reg(rm as usize, sf);
                 let result = if sub {
@@ -4270,7 +4494,7 @@ impl Interpreter {
                 } else {
                     (a as u32).wrapping_add(b as u32) as u64
                 };
-                self.set_reg(rd as usize, sf, result);
+                self.set_dst(rd as usize, sf, result);
                 Ok(false)
             }
             DecodedOp::AddImm { rd, rn, flags, imm } => {
@@ -4353,6 +4577,9 @@ impl Interpreter {
             } => {
                 let sf = flags & 1 != 0;
                 let neg = flags & 2 != 0;
+                if !sf && imm6 >= 32 {
+                    return Err(format!("invalid 32-bit shift amount {imm6}"));
+                }
                 let sf_shift = sf as u32;
                 let mut b = shift_value(
                     self.get_reg(rm as usize, sf),
@@ -4391,11 +4618,20 @@ impl Interpreter {
                 let setflags = flags & 4 != 0;
                 let extended = flags & 8 != 0;
                 let rd = rd as usize;
-                let a = self.get_reg(rn as usize, sf);
+                // Only the extended-register form treats Rn/Rd=31 as SP;
+                // the shifted-register form treats them as ZR.
+                let a = if extended {
+                    self.get_sp_or_reg(rn as usize, sf)
+                } else {
+                    self.get_reg(rn as usize, sf)
+                };
                 let b = if extended {
                     let raw = self.get_reg(rm as usize, true);
                     extend_value(raw, option as u32, imm3 as u32, sf)
                 } else {
+                    if !sf && imm6 >= 32 {
+                        return Err(format!("invalid 32-bit shift amount {imm6}"));
+                    }
                     shift_value(
                         self.get_reg(rm as usize, sf),
                         shift_type as u32,
@@ -4410,7 +4646,7 @@ impl Interpreter {
                 };
                 if setflags {
                     self.set_dst(rd, sf, result);
-                } else if rd == 31 {
+                } else if extended && rd == 31 {
                     self.sp = if sf { result } else { result & 0xFFFF_FFFF };
                 } else {
                     self.set_dst(rd, sf, result);
@@ -4564,9 +4800,8 @@ impl Interpreter {
                     }
                     return Ok(false);
                 }
-                if let Some(off) = self.mem.off(addr) {
-                    // Single bounds check for both halves (guard band covers
-                    // the second access); very hot in prologues/epilogues.
+                if let Some(off) = self.mem.off_len(addr, (size as usize) * 2) {
+                    // Both halves fit in guest memory: single bounds check.
                     unsafe {
                         let p = self.mem.raw_mut_ptr().add(off);
                         if load {
@@ -4595,11 +4830,13 @@ impl Interpreter {
                             let v2 = self.get_reg(rt2, true);
                             std::ptr::write_unaligned(p as *mut u64, v1.to_le());
                             std::ptr::write_unaligned(p.add(8) as *mut u64, v2.to_le());
+                            self.mem.note_write_range(off, 16);
                         } else {
                             let v1 = self.get_reg(rt, false);
                             let v2 = self.get_reg(rt2, false);
                             std::ptr::write_unaligned(p as *mut u32, (v1 as u32).to_le());
                             std::ptr::write_unaligned(p.add(4) as *mut u32, (v2 as u32).to_le());
+                            self.mem.note_write_range(off, 8);
                         }
                     }
                 } else if load {
@@ -4737,13 +4974,25 @@ impl Interpreter {
                 let sf = flags & 1 != 0;
                 let rd = rd as usize;
                 let imms = imms as u32;
+                if !sf && imms >= 32 {
+                    return Err(format!("invalid 32-bit EXTR amount {imms}"));
+                }
                 let a = self.get_reg(rn as usize, sf);
                 let b = self.get_reg(rm as usize, sf);
+                // EXTR shifts Rm right and Rm's high half in from Rn.
                 let result = if sf {
-                    (a >> imms) | (b << (64 - imms))
+                    if imms == 0 {
+                        b
+                    } else {
+                        (b >> imms) | (a << (64 - imms))
+                    }
                 } else {
                     let amt = imms % 32;
-                    (((a as u32) >> amt) | ((b as u32) << (32 - amt))) as u64
+                    if amt == 0 {
+                        b & 0xFFFF_FFFF
+                    } else {
+                        (((b as u32) >> amt) | ((a as u32) << (32 - amt))) as u64
+                    }
                 };
                 self.set_dst(rd, sf, result);
                 Ok(false)
@@ -4819,6 +5068,7 @@ impl Interpreter {
                     0b001001 => shift_value(a, 1, (b & 0x3F) as u32, sf),
                     0b001010 => shift_value(a, 2, (b & 0x3F) as u32, sf),
                     0b001011 => shift_value(a, 3, (b & 0x3F) as u32, sf),
+                    0x10..=0x17 => crc32_exec(opcode, a, b).unwrap(),
                     _ => return Err(format!("unsupported 2-source opcode {opcode:#b}")),
                 };
                 self.set_dst(rd as usize, sf, result);
@@ -4834,51 +5084,11 @@ impl Interpreter {
             } => {
                 let sf = flags & 1 != 0;
                 let o0 = flags & 2 != 0;
-                let a = self.get_reg(rn as usize, true);
-                let b = self.get_reg(rm as usize, true);
-                let acc = self.get_reg(ra as usize, true);
-                let result: u64 = match op31 {
-                    0b000 => {
-                        if o0 {
-                            if sf {
-                                acc.wrapping_sub(a.wrapping_mul(b))
-                            } else {
-                                (acc as u32).wrapping_sub((a as u32).wrapping_mul(b as u32)) as u64
-                            }
-                        } else if sf {
-                            acc.wrapping_add(a.wrapping_mul(b))
-                        } else {
-                            (acc as u32).wrapping_add((a as u32).wrapping_mul(b as u32)) as u64
-                        }
-                    }
-                    0b001 => {
-                        let prod =
-                            ((a as u32 as i32 as i64).wrapping_mul(b as u32 as i32 as i64)) as u64;
-                        if o0 {
-                            acc.wrapping_sub(prod)
-                        } else {
-                            acc.wrapping_add(prod)
-                        }
-                    }
-                    0b010 => {
-                        let prod = (a as i64 as i128).wrapping_mul(b as i64 as i128);
-                        (prod >> 64) as u64
-                    }
-                    0b101 => {
-                        let prod = (a as u32 as u64).wrapping_mul(b as u32 as u64);
-                        if o0 {
-                            acc.wrapping_sub(prod)
-                        } else {
-                            acc.wrapping_add(prod)
-                        }
-                    }
-                    0b110 => {
-                        let prod = (a as u128).wrapping_mul(b as u128);
-                        (prod >> 64) as u64
-                    }
-                    _ => return Err(format!("unsupported 3-source op31 {op31:#b}")),
-                };
-                self.set_dst(rd as usize, sf, result);
+                let result = self.data3_src_exec(sf, o0, op31, rn as usize, rm as usize, ra as usize)?;
+                // Widening multiply-add/sub (op31 001/101) always write Xd;
+                // plain MADD/MSUB and MULH follow sf.
+                let wide = sf || matches!(op31, 0b001 | 0b101);
+                self.set_dst(rd as usize, wide, result);
                 Ok(false)
             }
             DecodedOp::LoadLiteral { rt, opc, off } => {
@@ -5240,6 +5450,7 @@ impl Interpreter {
                                     );
                                 }
                             }
+                            self.mem.note_write_range(o, elem * 2);
                         }
                     }
                 } else if load {
@@ -5355,24 +5566,27 @@ impl Interpreter {
                         self.set_fp_d(rd, src);
                     }
                     8 | 9 | 10 | 11 | 12 | 14 | 15 => {
+                        let fpcr_mode = (self.fpcr >> 22) & 3;
                         if is_double {
                             let v = self.fp_d(rn);
                             let x = match opcode {
+                                8 => v.round_ties_even(),
                                 9 => v.ceil(),
                                 10 => v.floor(),
                                 11 => v.trunc(),
                                 12 => v.round(),
-                                _ => v.round_ties_even(),
+                                _ => fp_round_with_mode64(v, fpcr_mode),
                             };
                             self.set_fp_d(rd, x);
                         } else {
                             let v = self.fp_s(rn);
                             let x = match opcode {
+                                8 => v.round_ties_even(),
                                 9 => v.ceil(),
                                 10 => v.floor(),
                                 11 => v.trunc(),
                                 12 => v.round(),
-                                _ => v.round_ties_even(),
+                                _ => fp_round_with_mode32(v, fpcr_mode),
                             };
                             self.set_fp_s(rd, x);
                         }
@@ -5399,26 +5613,10 @@ impl Interpreter {
                         1 => a / b,
                         2 => a + b,
                         3 => a - b,
-                        4 => a.max(b),
-                        5 => a.min(b),
-                        6 => {
-                            if a.is_nan() {
-                                b
-                            } else if b.is_nan() {
-                                a
-                            } else {
-                                a.max(b)
-                            }
-                        }
-                        7 => {
-                            if a.is_nan() {
-                                b
-                            } else if b.is_nan() {
-                                a
-                            } else {
-                                a.min(b)
-                            }
-                        }
+                        4 => fp_max64(a, b),
+                        5 => fp_min64(a, b),
+                        6 => fp_maxnm64(a, b),
+                        7 => fp_minnm64(a, b),
                         8 => -(a * b),
                         _ => return Err(format!("unsupported FP 2-source opcode {opcode}")),
                     };
@@ -5431,26 +5629,10 @@ impl Interpreter {
                         1 => a / b,
                         2 => a + b,
                         3 => a - b,
-                        4 => a.max(b),
-                        5 => a.min(b),
-                        6 => {
-                            if a.is_nan() {
-                                b
-                            } else if b.is_nan() {
-                                a
-                            } else {
-                                a.max(b)
-                            }
-                        }
-                        7 => {
-                            if a.is_nan() {
-                                b
-                            } else if b.is_nan() {
-                                a
-                            } else {
-                                a.min(b)
-                            }
-                        }
+                        4 => fp_max32(a, b),
+                        5 => fp_min32(a, b),
+                        6 => fp_maxnm32(a, b),
+                        7 => fp_minnm32(a, b),
                         8 => -(a * b),
                         _ => return Err(format!("unsupported FP 2-source opcode {opcode}")),
                     };
@@ -5473,14 +5655,16 @@ impl Interpreter {
                 let ra = ra as usize;
                 let rd = rd as usize;
                 if is_double {
-                    let prod = self.fp_d(rn) * self.fp_d(rm);
+                    let a = self.fp_d(rn);
+                    let b = self.fp_d(rm);
                     let acc = self.fp_d(ra);
-                    let val = if sub { acc - prod } else { acc + prod };
+                    let val = if sub { (-a).mul_add(b, acc) } else { a.mul_add(b, acc) };
                     self.set_fp_d(rd, if neg { -val } else { val });
                 } else {
-                    let prod = self.fp_s(rn) * self.fp_s(rm);
+                    let a = self.fp_s(rn);
+                    let b = self.fp_s(rm);
                     let acc = self.fp_s(ra);
-                    let val = if sub { acc - prod } else { acc + prod };
+                    let val = if sub { (-a).mul_add(b, acc) } else { a.mul_add(b, acc) };
                     self.set_fp_s(rd, if neg { -val } else { val });
                 }
                 Ok(false)
@@ -5762,7 +5946,10 @@ impl Interpreter {
                     let yes = match kind {
                         0 => sa > sb,
                         1 => sa >= sb,
-                        _ => sa == sb,
+                        2 => av == bv,
+                        3 => av > bv,
+                        4 => av >= bv,
+                        _ => (av & bv) != 0, // CMTST
                     };
                     if yes {
                         res |= mask << sh;
@@ -5810,18 +5997,24 @@ impl Interpreter {
                 Ok(false)
             }
             DecodedOp::Fp(word) => {
-                self.pc = self.mem.addr(next_off as usize);
+                let fall = self.mem.addr(next_off as usize);
+                self.pc = fall;
                 if !self.exec_fp_simd(word)? {
                     return Err(format!(
                         "unsupported instruction {word:#010x} at pc={:#x}",
                         self.pc - 4
                     ));
                 }
-                Ok(false)
+                Ok(self.pc != fall)
             }
             DecodedOp::Raw(word) => {
-                self.pc = self.mem.addr(next_off as usize);
-                self.exec(word).map(|_| false)
+                // The raw executor may be a branch (e.g. a direct branch
+                // whose target was out of range at decode time) or touch pc
+                // via a system instruction; report whether control flowed.
+                let fall = self.mem.addr(next_off as usize);
+                self.pc = fall;
+                self.exec(word)?;
+                Ok(self.pc != fall)
             }
             _ => unreachable!("non-FP op passed to exec_decoded_fp"),
         }
@@ -6025,6 +6218,7 @@ impl Interpreter {
                         self.mem.note_write_range(off, n);
                     } else {
                         Self::check_host_addr(dst)?;
+                        verify_host_range(dst, n)?;
                         unsafe {
                             std::ptr::write_bytes(dst as *mut u8, val, n);
                         }
@@ -6055,6 +6249,8 @@ impl Interpreter {
                         (None, None) => {
                             Self::check_host_addr(a_addr)?;
                             Self::check_host_addr(b_addr)?;
+                            verify_host_range(a_addr, n)?;
+                            verify_host_range(b_addr, n)?;
                             unsafe {
                                 let a = std::slice::from_raw_parts(a_addr as *const u8, n);
                                 let b = std::slice::from_raw_parts(b_addr as *const u8, n);
@@ -6091,6 +6287,7 @@ impl Interpreter {
                         .position(|&b| b == needle)
                 } else {
                     Self::check_host_addr(base)?;
+                    verify_host_range(base, n)?;
                     unsafe {
                         std::slice::from_raw_parts(base as *const u8, n)
                             .iter()
@@ -6224,6 +6421,7 @@ impl Interpreter {
                         data.copy_from_slice(&self.mem.bytes()[off..off + total]);
                     } else {
                         Self::check_host_addr(base)?;
+                        verify_host_range(base, total)?;
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 base as *const u8,
@@ -6441,10 +6639,152 @@ impl Interpreter {
         self.exec(insn)
     }
 
+    /// Execute load/store-exclusive, acquire/release and LSE atomic
+    /// instructions. Returns Ok(false) when `i` is not one of these.
+    fn try_atomic_exec(&mut self, i: u32) -> Result<bool, String> {
+        // CAS / CASA / CASAL / CASL (compare and swap).
+        if i & 0x3FA0_7C00 == 0x08A0_7C00 {
+            let size_sel = (i >> 30) & 3;
+            let size = 1usize << size_sel;
+            let rs = ((i >> 16) & 0x1F) as usize;
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let rt = (i & 0x1F) as usize;
+            let addr = self.get_sp_or_reg(rn, true);
+            let old = self.ld(addr, size)?;
+            let expected = self.get_reg(rs, size == 8);
+            let newv = self.get_reg(rt, size == 8);
+            self.set_dst(rs, size == 8, old);
+            if old == expected {
+                self.st(addr, size, newv)?;
+            }
+            return Ok(true);
+        }
+        // Load/store exclusive (single) and load-acquire/store-release.
+        if i & 0x3F00_0000 == 0x0800_0000 {
+            // Pair forms (bit21=1) or non-standard Rt2 field are skipped.
+            if (i >> 21) & 1 != 0 || (i >> 10) & 0x1F != 0x1F {
+                return Ok(false);
+            }
+            let size_sel = (i >> 30) & 3;
+            let size = 1usize << size_sel;
+            let load = (i >> 22) & 1 != 0;
+            let acq_rel = (i >> 23) & 1 != 0;
+            let rs = ((i >> 16) & 0x1F) as usize;
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let rt = (i & 0x1F) as usize;
+            let addr = self.get_sp_or_reg(rn, true);
+            if acq_rel {
+                if load {
+                    let v = self.ld(addr, size)?;
+                    self.set_dst(rt, size == 8, v);
+                } else {
+                    let v = self.get_reg(rt, size == 8);
+                    self.st(addr, size, v)?;
+                }
+                return Ok(true);
+            }
+            if load {
+                let v = self.ld(addr, size)?;
+                self.set_dst(rt, size == 8, v);
+                self.exclusive = Some((addr, size));
+            } else {
+                let success = self.exclusive.take() == Some((addr, size));
+                if success {
+                    let v = self.get_reg(rt, size == 8);
+                    self.st(addr, size, v)?;
+                    self.set_dst(rs, false, 0);
+                } else {
+                    self.set_dst(rs, false, 1);
+                }
+            }
+            return Ok(true);
+        }
+        // LSE atomic memory operations.
+        if i & 0x3F20_0000 == 0x3820_0000 {
+            let size_sel = (i >> 30) & 3;
+            let size = 1usize << size_sel;
+            let bits = size * 8;
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let rs = ((i >> 16) & 0x1F) as usize;
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let rt = (i & 0x1F) as usize;
+            let opc = (i >> 12) & 0xF;
+            let addr = self.get_sp_or_reg(rn, true);
+            let old = self.ld(addr, size)? & mask;
+            let operand = self.get_reg(rs, size == 8) & mask;
+            let signed = |x: u64| sign_extend_bits(x, bits as u32) as i64;
+            let new = match opc {
+                0b0000 => old.wrapping_add(operand),
+                0b0001 => old & !operand,
+                0b0010 => old ^ operand,
+                0b0011 => old | operand,
+                0b0100 => {
+                    if signed(old) >= signed(operand) { old } else { operand }
+                }
+                0b0101 => {
+                    if signed(old) <= signed(operand) { old } else { operand }
+                }
+                0b0110 => old.max(operand),
+                0b0111 => old.min(operand),
+                0b1000 => operand, // SWP
+                _ => return Err(format!("unsupported atomic op {opc:#x} at {i:#010x}")),
+            } & mask;
+            self.st(addr, size, new)?;
+            self.set_dst(rt, size == 8, old);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn exec(&mut self, i: u32) -> StepResult {
         let sf = i & (1 << 31) != 0;
 
+        // Hints / barriers / pointer-auth hint encodings (NOP, WFE/WFI/SEV,
+        // DMB/DSB/ISB, BTI, PACIASP/AUTIASP, ...). Single-threaded execution
+        // makes barriers no-ops; PAC signing is skipped for arm64e binaries.
         if i & 0xFFFF_F000 == 0xD503_2000 || i & 0xFFFF_F000 == 0xD503_3000 {
+            return Ok(());
+        }
+        // Pointer authentication data-processing (PACIA/PACIB/AUTIA/.../
+        // XPACI/XPACD): treat as no-op so arm64e code runs unauthenticated.
+        if i & 0xFFFF_0000 == 0xDAC1_0000 {
+            return Ok(());
+        }
+        // RETAA/RETAB: authenticated return, same control flow as RET.
+        if i == 0xD65F_0BFF || i == 0xD65F_0FFF {
+            self.pc = self.regs[30];
+            return Ok(());
+        }
+        // BRAA/BRAB/BLRAA/BLRAB: authenticated indirect branch/call; the
+        // signature check is skipped and the branch uses Rn.
+        if i & 0xFF00_001F == 0xD700_0001 {
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let target = self.get_reg(rn, true);
+            if i & (1 << 21) != 0 {
+                self.regs[30] = self.pc;
+            }
+            self.pc = target;
+            return Ok(());
+        }
+        // MRS / MSR for FPCR and FPSR.
+        if i & 0xFFFF_FFE0 == 0xD53B_4400 {
+            let rt = (i & 0x1F) as usize;
+            self.set_dst(rt, true, self.fpcr as u64);
+            return Ok(());
+        }
+        if i & 0xFFFF_FFE0 == 0xD53B_4420 {
+            let rt = (i & 0x1F) as usize;
+            self.set_dst(rt, true, self.fpsr as u64);
+            return Ok(());
+        }
+        if i & 0xFFFF_FFE0 == 0xD51B_4400 {
+            let rt = (i & 0x1F) as usize;
+            self.fpcr = self.get_reg(rt, true) as u32;
+            return Ok(());
+        }
+        if i & 0xFFFF_FFE0 == 0xD51B_4420 {
+            let rt = (i & 0x1F) as usize;
+            self.fpsr = self.get_reg(rt, true) as u32;
             return Ok(());
         }
         if i & 0xFFF0_0000 == 0xD500_0000 {
@@ -6472,6 +6812,10 @@ impl Interpreter {
                 "executed zero/uninitialized memory at pc={:#x}",
                 self.pc - 4
             ));
+        }
+
+        if self.try_atomic_exec(i)? {
+            return Ok(());
         }
 
         // ADR / ADRP
@@ -6572,6 +6916,9 @@ impl Interpreter {
             if !sf && n_bit {
                 return Err("invalid bitfield N for 32-bit".to_string());
             }
+            if !sf && (immr >= 32 || imms >= 32) {
+                return Err(format!("invalid 32-bit bitfield immr={immr} imms={imms}"));
+            }
             let src = self.get_reg(rn, sf);
             let width_bits = |w: u32| -> u64 {
                 if w >= 64 {
@@ -6619,13 +6966,25 @@ impl Interpreter {
             let imms = ((i >> 10) & 0x3F) as u32;
             let rn = ((i >> 5) & 0x1F) as usize;
             let rd = (i & 0x1F) as usize;
+            if !sf && imms >= 32 {
+                return Err(format!("invalid 32-bit EXTR amount {imms} at {i:#010x}"));
+            }
             let a = self.get_reg(rn, sf);
             let b = self.get_reg(rm, sf);
+            // EXTR shifts Rm right and brings in the high bits of Rn.
             let result = if sf {
-                (a >> imms) | (b << (64 - imms))
+                if imms == 0 {
+                    b
+                } else {
+                    (b >> imms) | (a << (64 - imms))
+                }
             } else {
                 let amt = imms % 32;
-                (((a as u32) >> amt) | ((b as u32) << (32 - amt))) as u64
+                if amt == 0 {
+                    b & 0xFFFF_FFFF
+                } else {
+                    (((b as u32) >> amt) | ((a as u32) << (32 - amt))) as u64
+                }
             };
             self.set_dst(rd, sf, result);
             return Ok(());
@@ -6636,6 +6995,12 @@ impl Interpreter {
             let is_bl = (i >> 26) == 0b100101;
             let imm26 = sign_extend_imm((i & 0x3FF_FFFF) as i64, 26) << 2;
             let target = (self.pc as i64 - 4 + imm26) as u64;
+            if self.mem.off(target).is_none() {
+                return Err(format!(
+                    "branch target {target:#x} outside guest memory at pc={:#x}",
+                    self.pc - 4
+                ));
+            }
             if is_bl {
                 self.regs[30] = self.pc;
             }
@@ -6647,7 +7012,14 @@ impl Interpreter {
             let imm19 = sign_extend_imm(((i >> 5) & 0x7FFFF) as i64, 19) << 2;
             let cond = (i & 0xF) as u32;
             if self.cond_true(cond) {
-                self.pc = (self.pc as i64 - 4 + imm19) as u64;
+                let target = (self.pc as i64 - 4 + imm19) as u64;
+                if self.mem.off(target).is_none() {
+                    return Err(format!(
+                        "branch target {target:#x} outside guest memory at pc={:#x}",
+                        self.pc - 4
+                    ));
+                }
+                self.pc = target;
             }
             return Ok(());
         }
@@ -6659,7 +7031,14 @@ impl Interpreter {
             let is_zero = if sf { v == 0 } else { v & 0xFFFF_FFFF == 0 };
             if is_zero != op {
                 let imm19 = sign_extend_imm(((i >> 5) & 0x7FFFF) as i64, 19) << 2;
-                self.pc = (self.pc as i64 - 4 + imm19) as u64;
+                let target = (self.pc as i64 - 4 + imm19) as u64;
+                if self.mem.off(target).is_none() {
+                    return Err(format!(
+                        "branch target {target:#x} outside guest memory at pc={:#x}",
+                        self.pc - 4
+                    ));
+                }
+                self.pc = target;
             }
             return Ok(());
         }
@@ -6672,7 +7051,14 @@ impl Interpreter {
             let rt = (i & 0x1F) as usize;
             let is_set = (self.get_reg(rt, true) >> bit_pos) & 1 != 0;
             if is_set == op {
-                self.pc = (self.pc as i64 - 4 + imm14) as u64;
+                let target = (self.pc as i64 - 4 + imm14) as u64;
+                if self.mem.off(target).is_none() {
+                    return Err(format!(
+                        "branch target {target:#x} outside guest memory at pc={:#x}",
+                        self.pc - 4
+                    ));
+                }
+                self.pc = target;
             }
             return Ok(());
         }
@@ -6811,6 +7197,9 @@ impl Interpreter {
             let imm6 = ((i >> 10) & 0x3F) as u32;
             let rn = ((i >> 5) & 0x1F) as usize;
             let rd = (i & 0x1F) as usize;
+            if !sf && imm6 >= 32 {
+                return Err(format!("invalid 32-bit shift amount {imm6} at {i:#010x}"));
+            }
             let mut b = shift_value(self.get_reg(rm, sf), shift_type, imm6, sf);
             if neg {
                 b = !b;
@@ -6836,8 +7225,14 @@ impl Interpreter {
             let rm = ((i >> 16) & 0x1F) as usize;
             let rn = ((i >> 5) & 0x1F) as usize;
             let rd = (i & 0x1F) as usize;
-            let a = self.get_reg(rn, sf);
-            let b = if i & (1 << 21) != 0 {
+            let extended = i & (1 << 21) != 0;
+            // Only extended-register ADD/SUB treats Rn/Rd=31 as SP.
+            let a = if extended {
+                self.get_sp_or_reg(rn, sf)
+            } else {
+                self.get_reg(rn, sf)
+            };
+            let b = if extended {
                 let option = (i >> 13) & 0x7;
                 let imm3 = ((i >> 10) & 0x7) as u32;
                 let raw = self.get_reg(rm, true);
@@ -6848,6 +7243,9 @@ impl Interpreter {
                     return Err("ROR-shifted ADD/SUB is unallocated".to_string());
                 }
                 let imm6 = ((i >> 10) & 0x3F) as u32;
+                if !sf && imm6 >= 32 {
+                    return Err(format!("invalid 32-bit shift amount {imm6} at {i:#010x}"));
+                }
                 shift_value(self.get_reg(rm, sf), shift_type, imm6, sf)
             };
             let result = if op_sub {
@@ -6857,7 +7255,7 @@ impl Interpreter {
             };
             if setflags {
                 self.set_dst(rd, sf, result);
-            } else if rd == 31 {
+            } else if extended && rd == 31 {
                 self.sp = if sf { result } else { result & 0xFFFF_FFFF };
             } else {
                 self.set_dst(rd, sf, result);
@@ -6924,7 +7322,7 @@ impl Interpreter {
             } else {
                 match (op, op2) {
                     (0, 0) => b,
-                    (0, 1) => b + 1,
+                    (0, 1) => b.wrapping_add(1),
                     (1, 0) => !b,
                     (1, 1) => (!b).wrapping_add(1),
                     _ => return Err(format!("bad conditional select at {i:#010x}")),
@@ -6977,6 +7375,7 @@ impl Interpreter {
                 0b001001 => shift_value(a, 1, (b & 0x3F) as u32, sf),
                 0b001010 => shift_value(a, 2, (b & 0x3F) as u32, sf),
                 0b001011 => shift_value(a, 3, (b & 0x3F) as u32, sf),
+                0x10..=0x17 => crc32_exec(opcode as u8, a, b).unwrap(),
                 _ => {
                     return Err(format!(
                         "unsupported 2-source opcode {opcode:#b} at pc={:#x}",
@@ -7066,62 +7465,15 @@ impl Interpreter {
 
         // Data-processing (3 source): op31 in bits 23-21.
         if (i >> 24) & 0x1F == 0b11011 {
-            let op31 = (i >> 21) & 0x7;
+            let op31 = ((i >> 21) & 0x7) as u8;
             let o0 = i & (1 << 15) != 0;
             let rm = ((i >> 16) & 0x1F) as usize;
             let ra = ((i >> 10) & 0x1F) as usize;
             let rn = ((i >> 5) & 0x1F) as usize;
             let rd = (i & 0x1F) as usize;
-            let a = self.get_reg(rn, true);
-            let b = self.get_reg(rm, true);
-            let acc = self.get_reg(ra, true);
-            let result: u64 = match op31 {
-                0b000 => {
-                    if o0 {
-                        if sf {
-                            acc.wrapping_sub(a.wrapping_mul(b))
-                        } else {
-                            (acc as u32).wrapping_sub((a as u32).wrapping_mul(b as u32)) as u64
-                        }
-                    } else if sf {
-                        acc.wrapping_add(a.wrapping_mul(b))
-                    } else {
-                        (acc as u32).wrapping_add((a as u32).wrapping_mul(b as u32)) as u64
-                    }
-                }
-                0b001 => {
-                    let prod =
-                        ((a as u32 as i32 as i64).wrapping_mul(b as u32 as i32 as i64)) as u64;
-                    if o0 {
-                        acc.wrapping_sub(prod)
-                    } else {
-                        acc.wrapping_add(prod)
-                    }
-                }
-                0b010 => {
-                    let prod = (a as i64 as i128).wrapping_mul(b as i64 as i128);
-                    (prod >> 64) as u64
-                }
-                0b101 => {
-                    let prod = (a as u32 as u64).wrapping_mul(b as u32 as u64);
-                    if o0 {
-                        acc.wrapping_sub(prod)
-                    } else {
-                        acc.wrapping_add(prod)
-                    }
-                }
-                0b110 => {
-                    let prod = (a as u128).wrapping_mul(b as u128);
-                    (prod >> 64) as u64
-                }
-                _ => {
-                    return Err(format!(
-                        "unsupported 3-source op31 {op31:#b} at pc={:#x}",
-                        self.pc - 4
-                    ))
-                }
-            };
-            self.set_dst(rd, sf || op31 != 0b000, result);
+            let result = self.data3_src_exec(sf, o0, op31, rn, rm, ra)?;
+            let wide = sf || matches!(op31, 0b001 | 0b101);
+            self.set_dst(rd, wide, result);
             return Ok(());
         }
 
@@ -7140,24 +7492,276 @@ impl Interpreter {
 
     #[inline(always)]
     fn fp_s(&self, r: usize) -> f32 {
-        f32::from_bits(self.v[r & 31] as u32)
+        f32::from_bits(unsafe { *self.v.get_unchecked(r & 31) } as u32)
     }
     #[inline(always)]
     fn fp_d(&self, r: usize) -> f64 {
-        f64::from_bits(self.v[r & 31] as u64)
+        f64::from_bits(unsafe { *self.v.get_unchecked(r & 31) } as u64)
     }
     #[inline(always)]
     fn set_fp_s(&mut self, r: usize, val: f32) {
-        self.v[r & 31] = val.to_bits() as u128;
+        unsafe {
+            *self.v.get_unchecked_mut(r & 31) = val.to_bits() as u128;
+        }
     }
     #[inline(always)]
     fn set_fp_d(&mut self, r: usize, val: f64) {
-        self.v[r & 31] = val.to_bits() as u128;
+        unsafe {
+            *self.v.get_unchecked_mut(r & 31) = val.to_bits() as u128;
+        }
     }
 
     /// Execute the FP/SIMD instructions the interpreter supports. Returns
     /// Ok(true) when the instruction was handled, Ok(false) otherwise.
     fn exec_fp_simd(&mut self, i: u32) -> Result<bool, String> {
+        // FP/SIMD load literal (LDR St/Dt/Qt, label).
+        if i & 0x3F00_0000 == 0x1C00_0000 {
+            let opc = (i >> 30) & 3;
+            let imm19 = sign_extend_imm(((i >> 5) & 0x7FFFF) as i64, 19) << 2;
+            let rt = (i & 0x1F) as usize;
+            let addr = (self.pc as i64 - 4 + imm19) as u64;
+            let bytes = match opc {
+                0 => 4usize,
+                1 => 8,
+                2 => 16,
+                _ => return Err(format!("unallocated FP load literal at {i:#010x}")),
+            };
+            let data = self.ld_small(addr, bytes)?;
+            self.v[rt] = u128::from_le_bytes(data);
+            return Ok(true);
+        }
+
+        // Advanced SIMD vector floating-point three-same operations.
+        let vec_fp_masked = i & 0xBF20_FC00;
+        if matches!(
+            vec_fp_masked,
+            0x0E20_D400 | 0x2E20_DC00 | 0x2E20_FC00 | 0x0E20_F400 | 0x0E20_C400 | 0x0E20_CC00
+        ) {
+            let q = (i >> 30) & 1 != 0;
+            let es = if (i >> 22) & 1 != 0 { 8usize } else { 4usize };
+            let rm = ((i >> 16) & 0x1F) as usize;
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let rd = (i & 0x1F) as usize;
+            let op_hi = i & (1 << 23) != 0;
+            match vec_fp_masked {
+                0x0E20_D400 => {
+                    if es == 4 {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                            (if op_hi { x - y } else { x + y }).to_bits() as u64
+                        });
+                    } else {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+                            (if op_hi { x - y } else { x + y }).to_bits()
+                        });
+                    }
+                }
+                0x2E20_DC00 => {
+                    if es == 4 {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            (f32::from_bits(a as u32) * f32::from_bits(b as u32)).to_bits() as u64
+                        });
+                    } else {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            (f64::from_bits(a) * f64::from_bits(b)).to_bits()
+                        });
+                    }
+                }
+                0x2E20_FC00 => {
+                    if es == 4 {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            (f32::from_bits(a as u32) / f32::from_bits(b as u32)).to_bits() as u64
+                        });
+                    } else {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            (f64::from_bits(a) / f64::from_bits(b)).to_bits()
+                        });
+                    }
+                }
+                0x0E20_F400 => {
+                    if es == 4 {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                            (if op_hi { fp_min32(x, y) } else { fp_max32(x, y) }).to_bits() as u64
+                        });
+                    } else {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+                            (if op_hi { fp_min64(x, y) } else { fp_max64(x, y) }).to_bits()
+                        });
+                    }
+                }
+                0x0E20_C400 => {
+                    if es == 4 {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                            (if op_hi { fp_minnm32(x, y) } else { fp_maxnm32(x, y) }).to_bits() as u64
+                        });
+                    } else {
+                        vec_fp_binary(&mut self.v, rd, rn, rm, es, q, |a, b| {
+                            let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+                            (if op_hi { fp_minnm64(x, y) } else { fp_maxnm64(x, y) }).to_bits()
+                        });
+                    }
+                }
+                _ => {
+                    // FMLA (bit23=0) / FMLS (bit23=1): Vd +=/-= Vn * Vm, fused.
+                    if es == 4 {
+                        vec_fp_ternary(&mut self.v, rd, rn, rm, es, q, |acc, a, b| {
+                            let (x, y, z) = (
+                                f32::from_bits(acc as u32),
+                                f32::from_bits(a as u32),
+                                f32::from_bits(b as u32),
+                            );
+                            (if op_hi { (-y).mul_add(z, x) } else { y.mul_add(z, x) }).to_bits() as u64
+                        });
+                    } else {
+                        vec_fp_ternary(&mut self.v, rd, rn, rm, es, q, |acc, a, b| {
+                            let (x, y, z) = (
+                                f64::from_bits(acc),
+                                f64::from_bits(a),
+                                f64::from_bits(b),
+                            );
+                            (if op_hi { (-y).mul_add(z, x) } else { y.mul_add(z, x) }).to_bits()
+                        });
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
+        // Advanced SIMD vector FABS / FNEG (two-same, single source).
+        if i & 0xBFBF_FC00 == 0x0EA0_F800 || i & 0xBFBF_FC00 == 0x2EA0_F800 {
+            let neg = i & 0xBFBF_FC00 == 0x2EA0_F800;
+            let q = (i >> 30) & 1 != 0;
+            let es = if (i >> 22) & 1 != 0 { 8usize } else { 4usize };
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let rd = (i & 0x1F) as usize;
+            let total = if q { 16 } else { 8 };
+            let lanes = total / es;
+            let a = self.v[rn].to_le_bytes();
+            let mut out = [0u8; 16];
+            for l in 0..lanes {
+                let raw = vec_get_lane(&a, l, es);
+                let sign = if es == 8 { 1u64 << 63 } else { 1u64 << 31 };
+                let val = if neg { raw | sign } else { raw & !sign };
+                vec_put_lane(&mut out, l, es, val);
+            }
+            self.v[rd] = u128::from_le_bytes(out);
+            return Ok(true);
+        }
+
+        // Advanced SIMD integer MLA / MLS (three-same): Vd +/-= Vn * Vm.
+        if vec_fp_masked == 0x0E20_9400 || vec_fp_masked == 0x2E20_9400 {
+            let sub = vec_fp_masked == 0x2E20_9400;
+            let q = (i >> 30) & 1 != 0;
+            let es = 1usize << ((i >> 22) & 3);
+            let bits = es * 8;
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let rm = ((i >> 16) & 0x1F) as usize;
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let rd = (i & 0x1F) as usize;
+            let total = if q { 16 } else { 8 };
+            let lanes = total / es;
+            let a = self.v[rn].to_le_bytes();
+            let b = self.v[rm].to_le_bytes();
+            let acc = self.v[rd].to_le_bytes();
+            let mut out = [0u8; 16];
+            for l in 0..lanes {
+                let va = vec_get_lane(&a, l, es);
+                let vb = vec_get_lane(&b, l, es);
+                let vc = vec_get_lane(&acc, l, es);
+                let prod = va.wrapping_mul(vb) & mask;
+                let val = if sub {
+                    vc.wrapping_sub(prod) & mask
+                } else {
+                    vc.wrapping_add(prod) & mask
+                };
+                vec_put_lane(&mut out, l, es, val);
+            }
+            self.v[rd] = u128::from_le_bytes(out);
+            return Ok(true);
+        }
+
+        // Advanced SIMD structure load/store (LD1/ST1 one to four registers,
+        // no offset or immediate/register post-index).
+        if i & 0xBF00_0000 == 0x0C00_0000 {
+            let q = (i >> 30) & 1 != 0;
+            let load = (i >> 22) & 1 != 0;
+            let post = (i >> 23) & 1 != 0;
+            let rm_raw = (i >> 16) & 0x1F;
+            let opcode = (i >> 12) & 0xF;
+            let (nregs, interleaved) = match opcode {
+                0x7 => (1usize, false),
+                0xA => (2, false),
+                0x6 => (3, false),
+                0x2 => (4, false),
+                0x8 => (2, true), // LD2/ST2
+                0x4 => (3, true), // LD3/ST3
+                0x0 => (4, true), // LD4/ST4
+                _ => return Ok(false),
+            };
+            let size = (i >> 10) & 3;
+            let elem = 1usize << size;
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let rt = (i & 0x1F) as usize;
+            let reg_bytes = if q { 16usize } else { 8usize };
+            let total = nregs * reg_bytes;
+            let base = self.get_sp_or_reg(rn, true);
+            let addr = base;
+            if !interleaved {
+                if load {
+                    for r in 0..nregs {
+                        let data = self.ld_small(addr.wrapping_add((r * reg_bytes) as u64), reg_bytes)?;
+                        self.v[(rt + r) & 31] = u128::from_le_bytes(data);
+                    }
+                } else {
+                    for r in 0..nregs {
+                        let bytes = self.v[(rt + r) & 31].to_le_bytes();
+                        self.st_small(addr.wrapping_add((r * reg_bytes) as u64), &bytes[..reg_bytes])?;
+                    }
+                }
+            } else {
+                let elems_per_reg = reg_bytes / elem;
+                let mut regs_bytes = [[0u8; 16]; 4];
+                if load {
+                    for j in 0..elems_per_reg {
+                        for r in 0..nregs {
+                            let off = ((j * nregs + r) * elem) as u64;
+                            let data = self.ld_small(addr.wrapping_add(off), elem)?;
+                            regs_bytes[r][j * elem..j * elem + elem].copy_from_slice(&data[..elem]);
+                        }
+                    }
+                    for r in 0..nregs {
+                        self.v[(rt + r) & 31] = u128::from_le_bytes(regs_bytes[r]);
+                    }
+                } else {
+                    for r in 0..nregs {
+                        regs_bytes[r] = self.v[(rt + r) & 31].to_le_bytes();
+                    }
+                    for j in 0..elems_per_reg {
+                        for r in 0..nregs {
+                            let off = ((j * nregs + r) * elem) as u64;
+                            self.st_small(
+                                addr.wrapping_add(off),
+                                &regs_bytes[r][j * elem..j * elem + elem],
+                            )?;
+                        }
+                    }
+                }
+            }
+            if post {
+                let inc = if rm_raw == 31 {
+                    total as u64
+                } else {
+                    self.get_reg(rm_raw as usize, true)
+                };
+                self.set_reg(rn, true, base.wrapping_add(inc));
+            }
+            return Ok(true);
+        }
+
         // Advanced SIMD vector logical (register), including MOV Vd.16b alias.
         if i & 0x9F00_FC00 == 0x0E00_1C00 {
             let raw_op = ((i >> 21) & 7) as u8;
@@ -7467,6 +8071,84 @@ impl Interpreter {
                 return Ok(true);
             }
         }
+        // Vector integer compares (three-same): CMGT/CMGE/CMHI/CMHS/CMEQ/CMTST.
+        let cmp_kind = match i & 0xBF20_FC00 {
+            0x0E20_3400 => Some(0u8),
+            0x0E20_3C00 => Some(1),
+            0x2E20_8C00 => Some(2),
+            0x2E20_3400 => Some(3),
+            0x2E20_3C00 => Some(4),
+            0x0E20_8C00 => Some(5),
+            _ => None,
+        };
+        if let Some(kind) = cmp_kind {
+            let q = (i >> 30) & 1 != 0;
+            let size = (i >> 22) & 3;
+            let es = 1usize << size;
+            let bits = es * 8;
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let rm = ((i >> 16) & 0x1F) as usize;
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let rd = (i & 0x1F) as usize;
+            let total = if q { 16 } else { 8 };
+            let lanes = total / es;
+            let a = self.v[rn].to_le_bytes();
+            let b = self.v[rm].to_le_bytes();
+            let mut out = [0u8; 16];
+            for l in 0..lanes {
+                let av = vec_get_lane(&a, l, es);
+                let bv = vec_get_lane(&b, l, es);
+                let (sa, sb) = match size {
+                    0 => ((av as u8 as i8) as i64, (bv as u8 as i8) as i64),
+                    1 => ((av as u16 as i16) as i64, (bv as u16 as i16) as i64),
+                    2 => ((av as u32 as i32) as i64, (bv as u32 as i32) as i64),
+                    _ => (av as i64, bv as i64),
+                };
+                let yes = match kind {
+                    0 => sa > sb,
+                    1 => sa >= sb,
+                    2 => av == bv,
+                    3 => av > bv,
+                    4 => av >= bv,
+                    _ => (av & bv) != 0,
+                };
+                vec_put_lane(&mut out, l, es, if yes { mask } else { 0 });
+            }
+            self.v[rd] = u128::from_le_bytes(out);
+            return Ok(true);
+        }
+        // Compare against zero: CMEQ/CMLE/CMGT/CMGE/CMLT (vector, zero).
+        let zero_cmp = i & 0xBF20_FC00;
+        if matches!(
+            zero_cmp,
+            0x0E20_9800 | 0x2E20_9800 | 0x0E20_8800 | 0x2E20_8800 | 0x0E20_A800
+        ) {
+            let q = (i >> 30) & 1 != 0;
+            let es = 1usize << ((i >> 22) & 3);
+            let bits = es * 8;
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let rn = ((i >> 5) & 0x1F) as usize;
+            let rd = (i & 0x1F) as usize;
+            let total = if q { 16 } else { 8 };
+            let lanes = total / es;
+            let a = self.v[rn].to_le_bytes();
+            let mut out = [0u8; 16];
+            for l in 0..lanes {
+                let raw = vec_get_lane(&a, l, es);
+                let s = sign_extend_bits(raw, bits as u32) as i64;
+                let yes = match zero_cmp {
+                    0x0E20_9800 => raw == 0,
+                    0x2E20_9800 => s <= 0,
+                    0x0E20_8800 => s > 0,
+                    0x2E20_8800 => s >= 0,
+                    _ => s < 0,
+                };
+                vec_put_lane(&mut out, l, es, if yes { mask } else { 0 });
+            }
+            self.v[rd] = u128::from_le_bytes(out);
+            return Ok(true);
+        }
+
         // Vector ADD/SUB/MUL (integer lanes).
         if i & 0x9F20_0400 == 0x0E20_0400 {
             let opcode = (i >> 11) & 0x1F;
@@ -7752,12 +8434,22 @@ impl Interpreter {
                     };
                     self.set_fp_d(rd, src);
                 }
-                8 | 14 | 15 => {
+                8 => {
                     if is_double {
                         let x = self.fp_d(rn).round_ties_even();
                         self.set_fp_d(rd, x);
                     } else {
                         let x = self.fp_s(rn).round_ties_even();
+                        self.set_fp_s(rd, x);
+                    }
+                }
+                14 | 15 => {
+                    let mode = (self.fpcr >> 22) & 3;
+                    if is_double {
+                        let x = fp_round_with_mode64(self.fp_d(rn), mode);
+                        self.set_fp_d(rd, x);
+                    } else {
+                        let x = fp_round_with_mode32(self.fp_s(rn), mode);
                         self.set_fp_s(rd, x);
                     }
                 }
@@ -7807,7 +8499,7 @@ impl Interpreter {
         }
 
         // Floating-point 2-source (fmul/fdiv/fadd/fsub/fmax/fmin/...).
-        if i & 0xFF20_0C00 == 0x1E20_0800 {
+        if i & 0xFFA0_0C00 == 0x1E20_0800 {
             let is_double = (i >> 22) & 1 != 0;
             let opcode = (i >> 12) & 0xF;
             let rm = ((i >> 16) & 0x1F) as usize;
@@ -7821,26 +8513,10 @@ impl Interpreter {
                     1 => a / b,
                     2 => a + b,
                     3 => a - b,
-                    4 => a.max(b),
-                    5 => a.min(b),
-                    6 => {
-                        if a.is_nan() {
-                            b
-                        } else if b.is_nan() {
-                            a
-                        } else {
-                            a.max(b)
-                        }
-                    }
-                    7 => {
-                        if a.is_nan() {
-                            b
-                        } else if b.is_nan() {
-                            a
-                        } else {
-                            a.min(b)
-                        }
-                    }
+                    4 => fp_max64(a, b),
+                    5 => fp_min64(a, b),
+                    6 => fp_maxnm64(a, b),
+                    7 => fp_minnm64(a, b),
                     8 => -(a * b),
                     _ => {
                         return Err(format!(
@@ -7857,26 +8533,10 @@ impl Interpreter {
                     1 => a / b,
                     2 => a + b,
                     3 => a - b,
-                    4 => a.max(b),
-                    5 => a.min(b),
-                    6 => {
-                        if a.is_nan() {
-                            b
-                        } else if b.is_nan() {
-                            a
-                        } else {
-                            a.max(b)
-                        }
-                    }
-                    7 => {
-                        if a.is_nan() {
-                            b
-                        } else if b.is_nan() {
-                            a
-                        } else {
-                            a.min(b)
-                        }
-                    }
+                    4 => fp_max32(a, b),
+                    5 => fp_min32(a, b),
+                    6 => fp_maxnm32(a, b),
+                    7 => fp_minnm32(a, b),
                     8 => -(a * b),
                     _ => {
                         return Err(format!(
@@ -7890,7 +8550,7 @@ impl Interpreter {
         }
 
         // Floating-point 3-source FMA.
-        if (i >> 24) == 0x1F {
+        if (i >> 24) == 0x1F && i & 0x0080_0000 == 0 {
             let is_double = (i >> 22) & 1 != 0;
             let neg = (i >> 21) & 1 != 0;
             let sub = (i >> 15) & 1 != 0;
@@ -7899,21 +8559,23 @@ impl Interpreter {
             let rn = ((i >> 5) & 0x1F) as usize;
             let rd = (i & 0x1F) as usize;
             if is_double {
-                let prod = self.fp_d(rn) * self.fp_d(rm);
+                let a = self.fp_d(rn);
+                let b = self.fp_d(rm);
                 let acc = self.fp_d(ra);
-                let val = if sub { acc - prod } else { acc + prod };
+                let val = if sub { (-a).mul_add(b, acc) } else { a.mul_add(b, acc) };
                 self.set_fp_d(rd, if neg { -val } else { val });
             } else {
-                let prod = self.fp_s(rn) * self.fp_s(rm);
+                let a = self.fp_s(rn);
+                let b = self.fp_s(rm);
                 let acc = self.fp_s(ra);
-                let val = if sub { acc - prod } else { acc + prod };
+                let val = if sub { (-a).mul_add(b, acc) } else { a.mul_add(b, acc) };
                 self.set_fp_s(rd, if neg { -val } else { val });
             }
             return Ok(true);
         }
 
         // FCSEL.
-        if i & 0xFF20_0C00 == 0x1E20_0C00 {
+        if i & 0xFFA0_0C00 == 0x1E20_0C00 {
             let is_double = (i >> 22) & 1 != 0;
             let cond = (i >> 12) & 0xF;
             let rm = ((i >> 16) & 0x1F) as usize;
@@ -7931,7 +8593,7 @@ impl Interpreter {
         }
 
         // FCMP / FCMPE.
-        if i & 0xFF20_FC00 == 0x1E20_2000 {
+        if i & 0xFFA0_FC00 == 0x1E20_2000 {
             let is_double = (i >> 22) & 1 != 0;
             let rm = ((i >> 16) & 0x1F) as usize;
             let rn = ((i >> 5) & 0x1F) as usize;
@@ -7958,7 +8620,7 @@ impl Interpreter {
         }
 
         // FP <-> GP conversions and FMOV between GP/FP registers.
-        if i & 0x7F20_FC00 == 0x1E20_0000 {
+        if i & 0x7FA0_FC00 == 0x1E20_0000 {
             let gp64 = (i >> 31) & 1 != 0;
             let is_double = (i >> 22) & 1 != 0;
             let opcode = (i >> 16) & 0x1F;
@@ -8051,7 +8713,8 @@ impl Interpreter {
         if size_sel > 3 || opc > 3 || (size_sel == 3 && opc >= 2) {
             return false;
         }
-        let Some(off) = self.mem.off(addr) else {
+        let access_size = 1usize << size_sel;
+        let Some(off) = self.mem.off_len(addr, access_size) else {
             return false;
         };
         unsafe {
@@ -8065,6 +8728,7 @@ impl Interpreter {
                         2 => std::ptr::write_unaligned(p as *mut u32, (v as u32).to_le()),
                         _ => std::ptr::write_unaligned(p as *mut u64, v.to_le()),
                     }
+                    self.mem.note_write_range(off, access_size);
                 }
                 1 => {
                     let v = match size_sel {
@@ -8108,26 +8772,31 @@ impl Interpreter {
 
     #[inline(never)]
     fn exec_ldst(&mut self, rt: usize, addr: u64, size_sel: u32, opc: u32, sf: bool) -> StepResult {
+        if self.mem.off(addr).is_none() {
+            return self.exec_ldst_host(rt, addr, size_sel, opc, sf);
+        }
         // Dominant case in compiled ARM64: plain 64-bit LDR/STR.
         if size_sel == 3 && (opc == 0 || opc == 1) {
-            if let Some(off) = self.mem.off(addr) {
-                unsafe {
-                    let p = self.mem.raw_mut_ptr().add(off);
-                    if opc == 1 {
-                        let v = u64::from_le(std::ptr::read_unaligned(p as *const u64));
-                        self.set_dst(rt, true, v);
-                    } else {
-                        let v = self.get_reg(rt, true);
-                        std::ptr::write_unaligned(p as *mut u64, v.to_le());
-                    }
+            let off = self.mem.off_len(addr, 8).ok_or_else(|| {
+                format!("guest memory fault: access of 8 bytes at {addr:#x} crosses end of guest memory")
+            })?;
+            unsafe {
+                let p = self.mem.raw_mut_ptr().add(off);
+                if opc == 1 {
+                    let v = u64::from_le(std::ptr::read_unaligned(p as *const u64));
+                    self.set_dst(rt, true, v);
+                } else {
+                    let v = self.get_reg(rt, true);
+                    std::ptr::write_unaligned(p as *mut u64, v.to_le());
+                    self.mem.note_write_range(off, 8);
                 }
-                return Ok(());
             }
+            return Ok(());
         }
         let size = 1usize << size_sel;
-        let Some(off) = self.mem.off(addr) else {
-            return self.exec_ldst_host(rt, addr, size_sel, opc, sf);
-        };
+        let off = self.mem.off_len(addr, size).ok_or_else(|| {
+            format!("guest memory fault: access of {size} bytes at {addr:#x} crosses end of guest memory")
+        })?;
         // Fast path: guest memory, single range check + unaligned access.
         unsafe {
             let p = self.mem.raw_mut_ptr().add(off);
@@ -8141,6 +8810,7 @@ impl Interpreter {
                         8 => std::ptr::write_unaligned(p as *mut u64, v.to_le()),
                         _ => return Err("bad store size".to_string()),
                     }
+                    self.mem.note_write_range(off, size);
                     Ok(())
                 }
                 0b01 => {
@@ -8184,6 +8854,7 @@ impl Interpreter {
         }
     }
 
+    #[cold]
     #[inline(never)]
     fn exec_ldst_host(
         &mut self,
@@ -8224,6 +8895,55 @@ impl Interpreter {
     }
 }
 
+#[inline(always)]
+fn vec_fp_binary<F: Fn(u64, u64) -> u64>(
+    v: &mut [u128; 32],
+    rd: usize,
+    rn: usize,
+    rm: usize,
+    es: usize,
+    q: bool,
+    f: F,
+) {
+    let total = if q { 16 } else { 8 };
+    let lanes = total / es;
+    let a = v[rn & 31].to_le_bytes();
+    let b = v[rm & 31].to_le_bytes();
+    let mut out = [0u8; 16];
+    for l in 0..lanes {
+        let va = vec_get_lane(&a, l, es);
+        let vb = vec_get_lane(&b, l, es);
+        vec_put_lane(&mut out, l, es, f(va, vb));
+    }
+    v[rd & 31] = u128::from_le_bytes(out);
+}
+
+#[inline(always)]
+fn vec_fp_ternary<F: Fn(u64, u64, u64) -> u64>(
+    v: &mut [u128; 32],
+    rd: usize,
+    rn: usize,
+    rm: usize,
+    es: usize,
+    q: bool,
+    f: F,
+) {
+    let total = if q { 16 } else { 8 };
+    let lanes = total / es;
+    let a = v[rn & 31].to_le_bytes();
+    let b = v[rm & 31].to_le_bytes();
+    let acc = v[rd & 31].to_le_bytes();
+    let mut out = [0u8; 16];
+    for l in 0..lanes {
+        let va = vec_get_lane(&a, l, es);
+        let vb = vec_get_lane(&b, l, es);
+        let vc = vec_get_lane(&acc, l, es);
+        vec_put_lane(&mut out, l, es, f(vc, va, vb));
+    }
+    v[rd & 31] = u128::from_le_bytes(out);
+}
+
+#[inline(always)]
 fn vec_logical_exec(
     v: &mut [u128; 32],
     rd: usize,
@@ -8250,6 +8970,7 @@ fn vec_logical_exec(
     Ok(())
 }
 
+#[inline(always)]
 fn vec_shift_long_exec(
     v: &mut [u128; 32],
     rd: usize,
@@ -8301,6 +9022,7 @@ fn vec_shift_long_exec(
     Ok(())
 }
 
+#[inline(always)]
 fn vec_movi_exec(v: &mut [u128; 32], rd: usize, imm8: u8, cmode: u8, flags: u8) {
     let q = flags & 1 != 0;
     let op = flags & 2 != 0;
@@ -8350,6 +9072,7 @@ fn vec_movi_exec(v: &mut [u128; 32], rd: usize, imm8: u8, cmode: u8, flags: u8) 
     v[rd & 31] = out;
 }
 
+#[inline(always)]
 fn vec_scalar_cvt_exec(v: &mut [u128; 32], rd: usize, rn: usize, op: u8, flags: u8) {
     let unsigned = flags & 1 != 0;
     let is_double = flags & 2 != 0;
@@ -8437,11 +9160,207 @@ fn sign_extend_imm(value: i64, bits: u32) -> i64 {
     (value << shift) >> shift
 }
 
+/// Execute one ARM CRC32 instruction (opcode 0x10..0x17 of the
+/// data-processing 2-source group). Returns None for other opcodes.
+fn crc32_exec(opcode: u8, crc: u64, data: u64) -> Option<u64> {
+    if !(0x10..=0x17).contains(&opcode) {
+        return None;
+    }
+    let castagnoli = opcode >= 0x14;
+    let bytes = [1usize, 2, 4, 8][(opcode & 3) as usize];
+    let poly = if castagnoli { 0x82F6_3B78u32 } else { 0xEDB8_8320u32 };
+    let mut c = crc as u32;
+    for i in 0..bytes {
+        let byte = ((data >> (i * 8)) & 0xFF) as u8;
+        c ^= byte as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ poly
+            } else {
+                c >> 1
+            };
+        }
+    }
+    Some(c as u64)
+}
+
+/// Best-effort validation that a host pointer range is mapped before the
+/// interpreter dereferences it on behalf of the guest. Uses mincore on
+/// Linux/Android; other platforms fall back to the range check alone.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn verify_host_range(addr: u64, len: usize) -> Result<(), String> {
+    if len == 0 {
+        return Ok(());
+    }
+    extern "C" {
+        fn mincore(addr: *mut core::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+    }
+    let start = (addr as usize) & !0xfff;
+    let end = (addr as usize)
+        .checked_add(len)
+        .ok_or_else(|| format!("host memory fault: range overflow at {addr:#x}+{len}"))?;
+    let end_page = end.checked_add(0xfff).ok_or("host range overflow")? & !0xfff;
+    let mut cur = start;
+    let mut vec = [0u8; 256];
+    while cur < end_page {
+        let pages = ((end_page - cur) >> 12).min(vec.len());
+        let chunk = pages << 12;
+        let rc = unsafe { mincore(cur as *mut core::ffi::c_void, chunk, vec.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(format!(
+                "host memory fault: address {addr:#x}..{end:#x} is not mapped"
+            ));
+        }
+        cur += chunk;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn verify_host_range(_addr: u64, _len: usize) -> Result<(), String> {
+    Ok(())
+}
+
+#[inline(always)]
+fn quiet_nan64(x: f64) -> f64 {
+    f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000)
+}
+
+#[inline(always)]
+fn quiet_nan32(x: f32) -> f32 {
+    f32::from_bits(x.to_bits() | 0x0040_0000)
+}
+
+/// ARM FMAX/FMIN propagate NaNs (unlike IEEE maxNum, which Rust's
+/// f64::max/f32::max implement) and give +0/-0 deterministic handling.
+fn fp_max64(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return quiet_nan64(a);
+    }
+    if b.is_nan() {
+        return quiet_nan64(b);
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() && b.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    if a > b { a } else { b }
+}
+
+fn fp_min64(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return quiet_nan64(a);
+    }
+    if b.is_nan() {
+        return quiet_nan64(b);
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() || b.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    if a < b { a } else { b }
+}
+
+fn fp_maxnm64(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return if b.is_nan() { quiet_nan64(b) } else { b };
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() && b.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    if a > b { a } else { b }
+}
+
+fn fp_minnm64(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return if b.is_nan() { quiet_nan64(b) } else { b };
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() || b.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    if a < b { a } else { b }
+}
+
+fn fp_max32(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        return quiet_nan32(a);
+    }
+    if b.is_nan() {
+        return quiet_nan32(b);
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() && b.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    if a > b { a } else { b }
+}
+
+fn fp_min32(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        return quiet_nan32(a);
+    }
+    if b.is_nan() {
+        return quiet_nan32(b);
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() || b.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    if a < b { a } else { b }
+}
+
+fn fp_maxnm32(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        return if b.is_nan() { quiet_nan32(b) } else { b };
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() && b.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    if a > b { a } else { b }
+}
+
+fn fp_minnm32(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        return if b.is_nan() { quiet_nan32(b) } else { b };
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() || b.is_sign_negative() { -0.0 } else { 0.0 };
+    }
+    if a < b { a } else { b }
+}
+
+/// Round a double using the FPCR rounding mode (RN/RP/RM/RZ).
+fn fp_round_with_mode64(x: f64, mode: u32) -> f64 {
+    match mode & 3 {
+        0 => x.round_ties_even(),
+        1 => x.ceil(),
+        2 => x.floor(),
+        _ => x.trunc(),
+    }
+}
+
+fn fp_round_with_mode32(x: f32, mode: u32) -> f32 {
+    match mode & 3 {
+        0 => x.round_ties_even(),
+        1 => x.ceil(),
+        2 => x.floor(),
+        _ => x.trunc(),
+    }
+}
+
 #[inline(always)]
 fn shift_value(value: u64, shift_type: u32, amount: u32, sf: bool) -> u64 {
     let bits = if sf { 64 } else { 32 };
     let v = if sf { value } else { value & 0xFFFF_FFFF };
-    let amt = amount % bits;
+    let amt = amount & (bits - 1);
     match shift_type {
         0 => {
             if sf {
@@ -8491,10 +9410,11 @@ fn extend_value(value: u64, extend_type: u32, shift: u32, sf: bool) -> u64 {
 
 fn decode_bitmask(sf: bool, n_bit: bool, immr: u32, imms: u32) -> Result<(u64, u32), String> {
     let x = ((n_bit as u32) << 6) | (!imms & 0x3F);
-    let len = 31 - x.leading_zeros();
-    if len < 1 {
+    let len_i = 31i32 - x.leading_zeros() as i32;
+    if len_i < 1 {
         return Err("invalid logical immediate".to_string());
     }
+    let len = len_i as u32;
     let levels = (1u32 << len) - 1;
     let s = imms & levels;
     let r = immr & levels;
